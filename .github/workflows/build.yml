@@ -23,17 +23,15 @@ jobs:
         run: pip install -U platformio
       - name: Build firmware
         run: pio run
-      - name: Merge binaries
+      - name: Prepare separate binaries
         run: |
-          python3 ~/.platformio/packages/tool-esptoolpy/esptool.py --chip esp32s3 merge_bin \
-            -o merged-firmware.bin \
-            --flash_mode qio --flash_size 16MB \
-            0x0 .pio/build/esp32-s3-devkitc-1/bootloader.bin \
-            0x8000 .pio/build/esp32-s3-devkitc-1/partitions.bin \
-            0xe000 ~/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin \
-            0x10000 .pio/build/esp32-s3-devkitc-1/firmware.bin
-      - name: Upload merged-firmware.bin
+          mkdir -p out
+          cp .pio/build/esp32-s3-devkitc-1/bootloader.bin out/
+          cp .pio/build/esp32-s3-devkitc-1/partitions.bin out/
+          cp ~/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin out/
+          cp .pio/build/esp32-s3-devkitc-1/firmware.bin out/
+      - name: Upload binaries
         uses: actions/upload-artifact@v4
         with:
-          name: esp32-s3-full-firmware
-          path: merged-firmware.bin
+          name: esp32-s3-4files
+          path: out/
