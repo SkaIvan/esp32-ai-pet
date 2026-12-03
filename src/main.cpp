@@ -35,8 +35,8 @@ WebServer server(80);
 
 String gigaKey = "";
 String hfToken = "";
-String cityLat = "51.67";
-String cityLon = "39.18";
+String cityLat = "47.23";
+String cityLon = "38.90";
 int volumeLevel = 12;
 
 struct Station { const char* name; const char* url; };
@@ -65,7 +65,7 @@ int alarmHour = -1, alarmMin = -1;
 bool alarmTriggeredToday = false;
 
 #define SAMPLE_RATE 16000
-#define MAX_REC_SEC 6
+int maxRecSec = 6;
 uint8_t* wavBuffer = nullptr;
 
 void setLed(uint8_t r, uint8_t g, uint8_t b) {
@@ -151,10 +151,11 @@ void writeWavHeader(uint8_t* buf, uint32_t dataBytes) {
 }
 
 size_t recordAudio(bool waitButtonRelease) {
+  if (!wavBuffer) return 0;
   int32_t rawBuf[128];
   size_t bytesRead = 0;
   uint32_t pcmOffset = 44;
-  uint32_t maxBytes = 44 + SAMPLE_RATE * 2 * MAX_REC_SEC;
+  uint32_t maxBytes = 44 + SAMPLE_RATE * 2 * maxRecSec;
   unsigned long startRec = millis();
 
   while (pcmOffset + 512 < maxBytes) {
@@ -172,7 +173,7 @@ size_t recordAudio(bool waitButtonRelease) {
   return pcmOffset;
 }
 String speechToText(uint8_t* data, size_t len) {
-  if (hfToken.length() < 5) return "";
+  if (hfToken.length() < 5 || len == 0) return "";
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
@@ -482,10 +483,14 @@ void setup() {
   prefs.begin("ai-pet", false);
   gigaKey = prefs.getString("giga", "");
   hfToken = prefs.getString("hf", "");
-  cityLat = prefs.getString("lat", "51.67");
-  cityLon = prefs.getString("lon", "39.18");
+  cityLat = prefs.getString("lat", "47.23");
+  cityLon = prefs.getString("lon", "38.90");
 
-  wavBuffer = (uint8_t*)ps_malloc(44 + SAMPLE_RATE * 2 * MAX_REC_SEC);
+  wavBuffer = (uint8_t*)ps_malloc(44 + SAMPLE_RATE * 2 * maxRecSec);
+  if (!wavBuffer) {
+    maxRecSec = 3;
+    wavBuffer = (uint8_t*)malloc(44 + SAMPLE_RATE * 2 * maxRecSec);
+  }
 
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_6x13_t_cyrillic);
