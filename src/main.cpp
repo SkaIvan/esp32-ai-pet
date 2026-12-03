@@ -27,7 +27,7 @@
 #define I2S_MIC_SD  17
 #define MIC_PORT I2S_NUM_1
 
-U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE, I2C_SCL, I2C_SDA);
+U8G2_SSD1306_128X64_NONAME_F_SW_I2C u8g2(U8G2_R0, I2C_SCL, I2C_SDA, U8X8_PIN_NONE);
 Adafruit_NeoPixel led(1, RGB_PIN, NEO_GRB + NEO_KHZ800);
 Audio audio;
 Preferences prefs;
@@ -476,7 +476,6 @@ void setup() {
   led.begin();
   setLed(30, 20, 0);
 
-  Wire.begin(I2C_SDA, I2C_SCL);
   u8g2.begin();
   u8g2.enableUTF8Print();
 
