@@ -41,6 +41,7 @@ String cityLat = "47.23";
 String cityLon = "38.90";
 int volumeLevel = 19;
 String lastDebugMsg = "Пока нет запросов";
+int totalTouchTriggers = 0;
 
 struct Station { const char* name; const char* url; };
 Station stations[] = {
@@ -212,44 +213,43 @@ String speechToText(uint8_t* data, size_t len, int &httpCodeOut) {
   return result;
 }
 
-String urlEncode(String str) {
-  String encoded = "";
-  char buf[4];
-  for (unsigned int i = 0; i < str.length(); i++) {
-    uint8_t c = (uint8_t)str[i];
-    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
-      encoded += (char)c;
-    } else if (c == ' ') {
-      encoded += "%20";
-    } else {
-      sprintf(buf, "%%%02X", c);
-      encoded += buf;
-    }
-  }
-  return encoded;
-}
-
 String askAI(String userPrompt) {
+  if (hfToken.length() < 5) return "[SAD] Не задан токен HuggingFace.";
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
   http.setTimeout(20000);
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
 
-  String sysPrompt = "Ты милый настольный робот-питомец. Отвечай кратко (1-2 предложения) по-русски без смайликов. "
-                     "В конце ответа добавь тег эмоции: [HAPPY], [SURPRISED], [SAD] или [THINK]. "
-                     "Если просят действие, добавь тег: [RADIO_ON], [RADIO_OFF], [RADIO_NEXT], [VOL_UP], [VOL_DOWN], [RAIN], [SCREEN_CLOCK], [SCREEN_WEATHER], [TIMER_5], [TIMER_15]. "
-                     "Вопрос пользователя: " + userPrompt;
-
-  String url = "https://pollinations.ai" + urlEncode(sysPrompt);
-  http.begin(client, url);
+  http.begin(client, "https://huggingface.co");
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Authorization", "Bearer " + hfToken);
   http.addHeader("User-Agent", "Mozilla/5.0");
 
+  JsonDocument reqDoc;
+  reqDoc["model"] = "Qwen/Qwen2.5-7B-Instruct:hf-inference";
+  reqDoc["max_tokens"] = 180;
+  JsonArray msgs = reqDoc["messages"].to<JsonArray>();
+
+  JsonObject sys = msgs.add<JsonObject>();
+  sys["role"] = "system";
+  sys["content"] = "Ты живой милый настольный робот-питомец. Отвечай кратко (1-2 предложения) по-русски без смайликов. "
+                   "В конце ответа добавь тег твоей эмоции: [HAPPY], [SURPRISED], [SAD] или [THINK]. "
+                   "Если пользователь просит действие, также добавь тег: "
+                   "[RADIO_ON], [RADIO_OFF], [RADIO_NEXT], [VOL_UP], [VOL_DOWN], [RAIN], [SCREEN_CLOCK], [SCREEN_WEATHER], [TIMER_5], [TIMER_15].";
+
+  JsonObject usr = msgs.add<JsonObject>();
+  usr["role"] = "user";
+  usr["content"] = userPrompt;
+
+  String body;
+  serializeJson(reqDoc, body);
   String reply = "[SAD] Не удалось получить ответ.";
-  int chatCode = http.GET();
+  int chatCode = http.POST(body);
   String chatResp = http.getString();
-  if (chatCode == 200 && chatResp.length() > 0) {
-    reply = chatResp;
+  if (chatCode == 200) {
+    JsonDocument resDoc;
+    deserializeJson(resDoc, chatResp);
+    reply = resDoc["choices"][0]["message"]["content"].as<String>();
     reply.trim();
     lastDebugMsg = "OK: " + reply;
   } else {
@@ -408,7 +408,7 @@ void handleWebRoot() {
                 "button{background:#2ea043;border:none;font-weight:bold;cursor:pointer}.box{background:#1e1e1e;padding:10px;border-radius:8px;font-size:13px;word-break:break-all}"
                 ".row{display:flex;gap:6px}.row button{flex:1;background:#30363d}</style></head><body>"
                 "<h2>Управление ИИ-Питомцем</h2>"
-                "<p style='font-size:13px;color:#aaa'>Состояние пина кнопки (GPIO 14): <b>" + String(digitalRead(TOUCH_PIN)) + "</b></p>"
+                "<p style='font-size:13px;color:#aaa'>GPIO 14: <b>" + String(digitalRead(TOUCH_PIN)) + "</b> | Срабатываний кнопки: <b>" + String(totalTouchTriggers) + "</b></p>"
                 "<div class='row'>"
                 "<button onclick=\"location.href='/scr?s=0'\">Глазки</button>"
                 "<button onclick=\"location.href='/scr?s=1'\">Часы</button>"
@@ -676,7 +676,6 @@ void loop() {
     lastWeatherUpdate = millis();
   }
 
-  // Реакция на любое переключение пина (работает и в режиме кнопки, и в режиме Toggle)
   static int lastTouchState = -1;
   static unsigned long lastEventTime = 0;
   static int eventCount = 0;
@@ -689,6 +688,7 @@ void loop() {
     lastEventTime = millis();
     lastActivity = millis();
     eventCount++;
+    totalTouchTriggers++;
   }
 
   if (eventCount > 0 && (millis() - lastEventTime > 450)) {
