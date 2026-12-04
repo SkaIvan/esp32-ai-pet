@@ -16,6 +16,7 @@
 #define I2C_SDA 8
 #define I2C_SCL 9
 #define TOUCH_PIN 4
+#define BOOT_PIN 0
 #define RGB_PIN 48
 
 #define I2S_SPK_BCLK 5
@@ -32,6 +33,7 @@ Adafruit_NeoPixel led(1, RGB_PIN, NEO_GRB + NEO_KHZ800);
 Audio audio;
 Preferences prefs;
 WebServer server(80);
+WiFiManager wm;
 
 String gigaKey = "";
 String hfToken = "";
@@ -452,6 +454,7 @@ void handleWebRoot() {
                 "<form action='/chat' method='POST'><input name='q' placeholder='Спроси что-нибудь или скажи: Включи радио'>"
                 "<button type='submit' style='background:#1f6feb'>Отправить</button></form>"
                 "<p><b>Последний ответ сервера:</b></p><div class='box'>" + lastDebugMsg + "</div>"
+                "<hr><form action='/resetwifi' method='POST'><button type='submit' style='background:#da3633'>Сменить сеть Wi-Fi</button></form>"
                 "</body></html>";
   server.send(200, "text/html", html);
 }
@@ -486,6 +489,13 @@ void handleWebChat() {
     String reply = askGigaChat(q);
     handleAiResponse(reply);
   }
+}
+
+void handleResetWifi() {
+  server.send(200, "text/html", "<meta charset='utf-8'><h3>Настройки Wi-Fi сброшены! Подключитесь к сети ESP32-Pet-Setup на телефоне.</h3>");
+  delay(800);
+  wm.resetSettings();
+  ESP.restart();
 }
 void drawEyes() {
   static float eyeX = 0, eyeY = 0;
@@ -619,11 +629,25 @@ void drawWeather3Days() {
 void setup() {
   Serial.begin(115200);
   pinMode(TOUCH_PIN, INPUT);
+  pinMode(BOOT_PIN, INPUT_PULLUP);
   led.begin();
   setLed(30, 20, 0);
 
   u8g2.begin();
   u8g2.enableUTF8Print();
+
+  // Даём 2 секунды после включения/RST: если зажать BOOT — сбрасываем Wi-Fi
+  delay(1500);
+  if (digitalRead(BOOT_PIN) == LOW) {
+    setLed(60, 0, 0);
+    u8g2.clearBuffer();
+    u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+    u8g2.drawUTF8(15, 35, "Сброс Wi-Fi...");
+    u8g2.sendBuffer();
+    wm.resetSettings();
+    delay(1500);
+    setLed(30, 20, 0);
+  }
 
   prefs.begin("ai-pet", false);
   gigaKey = prefs.getString("giga", "");
@@ -644,7 +668,6 @@ void setup() {
   u8g2.drawUTF8(5, 45, "Подключение Wi-Fi...");
   u8g2.sendBuffer();
 
-  WiFiManager wm;
   wm.setConfigPortalTimeout(180);
   if (!wm.autoConnect("ESP32-Pet-Setup")) {
     ESP.restart();
@@ -660,6 +683,7 @@ void setup() {
   server.on("/", handleWebRoot);
   server.on("/save", HTTP_POST, handleWebSave);
   server.on("/chat", HTTP_POST, handleWebChat);
+  server.on("/resetwifi", HTTP_POST, handleResetWifi);
   server.begin();
 
   lastActivity = millis();
