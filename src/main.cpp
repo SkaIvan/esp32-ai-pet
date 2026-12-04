@@ -37,7 +37,7 @@ String gigaKey = "";
 String hfToken = "";
 String cityLat = "47.23";
 String cityLon = "38.90";
-int volumeLevel = 12;
+int volumeLevel = 19;
 
 struct Station { const char* name; const char* url; };
 Station stations[] = {
@@ -53,6 +53,8 @@ bool radioPlaying = false;
 
 int currentScreen = 0;
 int emotion = 0;
+unsigned long emotionUntil = 0;
+unsigned long lastActivity = 0;
 String statusBanner = "";
 unsigned long bannerUntil = 0;
 
@@ -67,13 +69,19 @@ bool alarmTriggeredToday = false;
 #define SAMPLE_RATE 16000
 int maxRecSec = 6;
 uint8_t* wavBuffer = nullptr;
+int16_t maxMicPeak = 0;
 
 void setLed(uint8_t r, uint8_t g, uint8_t b) {
   led.setPixelColor(0, led.Color(r, g, b));
   led.show();
 }
 
-void showBanner(String text, int ms = 2000) {
+void setEmotion(int em, int ms = 4000) {
+  emotion = em;
+  emotionUntil = millis() + ms;
+}
+
+void showBanner(String text, int ms = 2500) {
   statusBanner = text;
   bannerUntil = millis() + ms;
 }
@@ -108,7 +116,6 @@ void updateWeather() {
   }
   http.end();
 }
-
 void initMic() {
   i2s_config_t cfg = {
     .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
@@ -157,6 +164,7 @@ size_t recordAudio(bool waitButtonRelease) {
   uint32_t pcmOffset = 44;
   uint32_t maxBytes = 44 + SAMPLE_RATE * 2 * maxRecSec;
   unsigned long startRec = millis();
+  maxMicPeak = 0;
 
   while (pcmOffset + 512 < maxBytes) {
     if (waitButtonRelease && digitalRead(TOUCH_PIN) == LOW && (millis() - startRec > 700)) break;
@@ -164,7 +172,9 @@ size_t recordAudio(bool waitButtonRelease) {
     i2s_read(MIC_PORT, rawBuf, sizeof(rawBuf), &bytesRead, 100);
     int samples = bytesRead / 4;
     for (int i = 0; i < samples; i++) {
-      int16_t sample16 = (int16_t)(rawBuf[i] >> 14);
+      int16_t sample16 = (int16_t)(rawBuf[i] >> 13);
+      int16_t absVal = abs(sample16);
+      if (absVal > maxMicPeak) maxMicPeak = absVal;
       wavBuffer[pcmOffset++] = sample16 & 0xFF;
       wavBuffer[pcmOffset++] = (sample16 >> 8) & 0xFF;
     }
@@ -172,19 +182,24 @@ size_t recordAudio(bool waitButtonRelease) {
   writeWavHeader(wavBuffer, pcmOffset - 44);
   return pcmOffset;
 }
-String speechToText(uint8_t* data, size_t len) {
-  if (hfToken.length() < 5 || len == 0) return "";
+
+String speechToText(uint8_t* data, size_t len, int &httpCodeOut) {
+  httpCodeOut = 0;
+  if (hfToken.length() < 5 || len == 0) {
+    httpCodeOut = -1;
+    return "";
+  }
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
-  http.setTimeout(15000);
+  http.setTimeout(20000);
   http.begin(client, "https://huggingface.co");
   http.addHeader("Authorization", "Bearer " + hfToken);
   http.addHeader("Content-Type", "audio/wav");
 
-  int code = http.POST(data, len);
+  httpCodeOut = http.POST(data, len);
   String result = "";
-  if (code == 200) {
+  if (httpCodeOut == 200) {
     JsonDocument doc;
     deserializeJson(doc, http.getString());
     result = doc["text"].as<String>();
@@ -195,7 +210,7 @@ String speechToText(uint8_t* data, size_t len) {
 }
 
 String askGigaChat(String userPrompt) {
-  if (gigaKey.length() < 10) return "Не задан ключ ГигаЧат в настройках.";
+  if (gigaKey.length() < 10) return "[SAD] Не задан ключ ГигаЧат в настройках.";
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
@@ -204,17 +219,23 @@ String askGigaChat(String userPrompt) {
   http.begin(client, "https://sberbank.ru");
   http.addHeader("Content-Type", "application/x-www-form-urlencoded");
   http.addHeader("Accept", "application/json");
-  http.addHeader("RqUID", "6f0b1291-c7f3-43c6-bb2e-9f3efb2dc98e");
+
+  char rquid[37];
+  snprintf(rquid, sizeof(rquid), "%08x-%04x-4%03x-8%03x-%012llx",
+           (uint32_t)esp_random(), (uint16_t)esp_random(), (uint16_t)esp_random() & 0x0FFF,
+           (uint16_t)esp_random() & 0x0FFF, ((uint64_t)esp_random() << 32) | esp_random());
+  http.addHeader("RqUID", rquid);
   http.addHeader("Authorization", "Basic " + gigaKey);
 
   String accessToken = "";
-  if (http.POST("scope=GIGACHAT_API_PERS") == 200) {
+  int authCode = http.POST("scope=GIGACHAT_API_PERS");
+  if (authCode == 200) {
     JsonDocument doc;
     deserializeJson(doc, http.getString());
     accessToken = doc["access_token"].as<String>();
   }
   http.end();
-  if (accessToken == "") return "Ошибка авторизации ГигаЧат.";
+  if (accessToken == "") return "[SAD] Ошибка ГигаЧат: код " + String(authCode);
 
   http.begin(client, "https://sberbank.ru");
   http.addHeader("Content-Type", "application/json");
@@ -225,8 +246,9 @@ String askGigaChat(String userPrompt) {
   JsonArray msgs = reqDoc["messages"].to<JsonArray>();
   JsonObject sys = msgs.add<JsonObject>();
   sys["role"] = "system";
-  sys["content"] = "Ты милый настольный робот-питомец. Отвечай кратко (1-2 предложения) по-русски без смайликов. "
-                   "Если пользователь просит действие, добавь в самый конец тег: "
+  sys["content"] = "Ты живой милый настольный робот-питомец. Отвечай кратко (1-2 предложения) по-русски без смайликов. "
+                   "В конце ответа добавь тег твоей эмоции: [HAPPY], [SURPRISED], [SAD] или [THINK]. "
+                   "Если пользователь просит действие, также добавь тег: "
                    "[RADIO_ON], [RADIO_OFF], [RADIO_NEXT], [VOL_UP], [VOL_DOWN], [RAIN], [SCREEN_CLOCK], [SCREEN_WEATHER], [TIMER_5], [TIMER_15].";
   JsonObject usr = msgs.add<JsonObject>();
   usr["role"] = "user";
@@ -234,18 +256,26 @@ String askGigaChat(String userPrompt) {
 
   String body;
   serializeJson(reqDoc, body);
-  String reply = "Не удалось получить ответ.";
-  if (http.POST(body) == 200) {
+  String reply = "[SAD] Не удалось получить ответ.";
+  int chatCode = http.POST(body);
+  if (chatCode == 200) {
     JsonDocument resDoc;
     deserializeJson(resDoc, http.getString());
     reply = resDoc["choices"][0]["message"]["content"].as<String>();
+  } else {
+    reply = "[SAD] Ошибка ответа ИИ: код " + String(chatCode);
   }
   http.end();
   return reply;
 }
-
 void handleAiResponse(String rawReply) {
   bool resumeRadioAfter = false;
+  int replyEmotion = 1;
+
+  if (rawReply.indexOf("[HAPPY]") >= 0) { rawReply.replace("[HAPPY]", ""); replyEmotion = 1; }
+  if (rawReply.indexOf("[THINK]") >= 0) { rawReply.replace("[THINK]", ""); replyEmotion = 3; }
+  if (rawReply.indexOf("[SURPRISED]") >= 0) { rawReply.replace("[SURPRISED]", ""); replyEmotion = 4; }
+  if (rawReply.indexOf("[SAD]") >= 0) { rawReply.replace("[SAD]", ""); replyEmotion = 5; }
 
   if (rawReply.indexOf("[RADIO_ON]") >= 0) {
     rawReply.replace("[RADIO_ON]", "");
@@ -271,13 +301,15 @@ void handleAiResponse(String rawReply) {
   }
   if (rawReply.indexOf("[VOL_UP]") >= 0) {
     rawReply.replace("[VOL_UP]", "");
-    volumeLevel = min(21, volumeLevel + 3);
+    volumeLevel = min(21, volumeLevel + 2);
     audio.setVolume(volumeLevel);
+    prefs.putInt("vol", volumeLevel);
   }
   if (rawReply.indexOf("[VOL_DOWN]") >= 0) {
     rawReply.replace("[VOL_DOWN]", "");
-    volumeLevel = max(2, volumeLevel - 3);
+    volumeLevel = max(4, volumeLevel - 3);
     audio.setVolume(volumeLevel);
+    prefs.putInt("vol", volumeLevel);
   }
   if (rawReply.indexOf("[SCREEN_CLOCK]") >= 0) {
     rawReply.replace("[SCREEN_CLOCK]", "");
@@ -297,10 +329,15 @@ void handleAiResponse(String rawReply) {
   }
 
   rawReply.trim();
-  emotion = 1;
-  setLed(0, 40, 0);
+  setEmotion(replyEmotion, 5000);
+  if (replyEmotion == 5) setLed(50, 0, 0);
+  else if (replyEmotion == 4) setLed(40, 30, 0);
+  else setLed(0, 40, 0);
+
+  showBanner(rawReply, 4000);
 
   if (rawReply.length() > 0) {
+    audio.setVolume(volumeLevel);
     audio.connecttospeech(rawReply.c_str(), "ru");
     while (audio.isRunning()) {
       audio.loop();
@@ -312,11 +349,11 @@ void handleAiResponse(String rawReply) {
     audio.connecttohost(stations[currentStation].url);
     showBanner(stations[currentStation].name);
   }
-  emotion = 0;
   setLed(0, 0, 15);
 }
 
 void runVoiceInteraction() {
+  lastActivity = millis();
   bool wasRadio = radioPlaying;
   if (wasRadio) audio.stopSong();
 
@@ -325,23 +362,35 @@ void runVoiceInteraction() {
   setLed(0, 0, 60);
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-  u8g2.drawStr(25, 35, "Слушаю вас...");
+  u8g2.drawUTF8(22, 35, "Слушаю вас...");
   u8g2.sendBuffer();
 
   size_t len = recordAudio(true);
+
+  if (maxMicPeak < 15) {
+    setEmotion(5, 3000);
+    showBanner("Микрофон: тишина", 3000);
+    if (wasRadio) audio.connecttohost(stations[currentStation].url);
+    setLed(0, 0, 15);
+    return;
+  }
 
   emotion = 3;
   setLed(40, 0, 50);
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-  u8g2.drawStr(32, 35, "Думаю...");
+  u8g2.drawUTF8(32, 35, "Думаю...");
   u8g2.sendBuffer();
 
-  String text = speechToText(wavBuffer, len);
+  int whisperCode = 0;
+  String text = speechToText(wavBuffer, len, whisperCode);
   if (text.length() < 2) {
-    showBanner("Не расслышал");
+    setEmotion(5, 3000);
+    if (whisperCode == -1) showBanner("Нет HF токена!", 3000);
+    else if (whisperCode != 200) showBanner("Whisper код: " + String(whisperCode), 3000);
+    else showBanner("Не расслышал", 2500);
+
     if (wasRadio) audio.connecttohost(stations[currentStation].url);
-    emotion = 0;
     setLed(0, 0, 15);
     return;
   }
@@ -359,6 +408,7 @@ void handleWebRoot() {
                 "<form action='/save' method='POST'>"
                 "GigaChat Auth Key:<input name='giga' value='" + gigaKey + "'>"
                 "HuggingFace Token (hf_...):<input name='hf' value='" + hfToken + "'>"
+                "Громкость динамика (1..21):<input type='number' min='1' max='21' name='vol' value='" + String(volumeLevel) + "'>"
                 "Широта города (Lat):<input name='lat' value='" + cityLat + "'>"
                 "Долгота города (Lon):<input name='lon' value='" + cityLon + "'>"
                 "Будильник (ЧЧ:ММ, пусто=выкл):<input name='alarm' placeholder='07:30'>"
@@ -371,8 +421,9 @@ void handleWebRoot() {
 }
 
 void handleWebSave() {
-  if (server.hasArg("giga")) { gigaKey = server.arg("giga"); prefs.putString("giga", gigaKey); }
-  if (server.hasArg("hf"))   { hfToken = server.arg("hf"); prefs.putString("hf", hfToken); }
+  if (server.hasArg("giga")) { gigaKey = server.arg("giga"); gigaKey.trim(); prefs.putString("giga", gigaKey); }
+  if (server.hasArg("hf"))   { hfToken = server.arg("hf"); hfToken.trim(); prefs.putString("hf", hfToken); }
+  if (server.hasArg("vol"))  { volumeLevel = constrain(server.arg("vol").toInt(), 1, 21); prefs.putInt("vol", volumeLevel); audio.setVolume(volumeLevel); }
   if (server.hasArg("lat"))  { cityLat = server.arg("lat"); prefs.putString("lat", cityLat); }
   if (server.hasArg("lon"))  { cityLon = server.arg("lon"); prefs.putString("lon", cityLon); }
   if (server.hasArg("alarm")) {
@@ -391,6 +442,7 @@ void handleWebSave() {
 }
 
 void handleWebChat() {
+  lastActivity = millis();
   String q = server.arg("q");
   server.send(200, "text/html", "<meta charset='utf-8'><h3>Отправлено питомцу! <a href='/'>Назад</a></h3>");
   if (q.length() > 0) {
@@ -400,33 +452,91 @@ void handleWebChat() {
   }
 }
 void drawEyes() {
-  static int eyeX = 0, eyeY = 0, targetX = 0, targetY = 0;
+  static float eyeX = 0, eyeY = 0;
+  static int targetX = 0, targetY = 0;
   static bool blinking = false;
   static unsigned long lastBlink = 0, lastMove = 0;
   unsigned long now = millis();
 
-  if (now - lastMove > 2600) {
-    targetX = random(-12, 13);
+  if (emotion != 0 && emotion != 6 && now > emotionUntil) {
+    emotion = 0;
+  }
+
+  int activeEm = emotion;
+  if (activeEm == 0 && (now - lastActivity > 300000)) {
+    activeEm = 6;
+  }
+
+  if (activeEm == 3) {
+    targetX = 11; targetY = -7;
+  } else if (activeEm == 6) {
+    targetX = 0; targetY = 5;
+  } else if (now - lastMove > 2400) {
+    targetX = random(-11, 12);
     targetY = random(-6, 7);
     lastMove = now;
   }
-  eyeX += (targetX - eyeX) * 0.2;
-  eyeY += (targetY - eyeY) * 0.2;
 
-  if (!blinking && now - lastBlink > 4000) { blinking = true; lastBlink = now; }
-  if (blinking && now - lastBlink > 140) { blinking = false; }
+  eyeX += (targetX - eyeX) * 0.22;
+  eyeY += (targetY - eyeY) * 0.22;
 
-  int lx = 36 + eyeX, rx = 92 + eyeX, cy = 32 + eyeY;
-  int ew = 36, eh = blinking ? 4 : 44;
+  if (!blinking && now - lastBlink > 3800 && activeEm != 1 && activeEm != 6) {
+    blinking = true;
+    lastBlink = now;
+  }
+  if (blinking && now - lastBlink > 130) {
+    blinking = false;
+  }
 
-  u8g2.drawRBox(lx - ew/2, cy - eh/2, ew, eh, blinking ? 1 : 10);
-  u8g2.drawRBox(rx - ew/2, cy - eh/2, ew, eh, blinking ? 1 : 10);
+  int lx = 36 + (int)eyeX;
+  int rx = 92 + (int)eyeX;
+  int cy = 32 + (int)eyeY;
+  int ew = 36;
+  int eh = blinking ? 4 : 44;
 
-  if (emotion == 1 && !blinking) {
-    u8g2.setDrawColor(0);
-    u8g2.drawDisc(lx, cy + 24, 21);
-    u8g2.drawDisc(rx, cy + 24, 21);
-    u8g2.setDrawColor(1);
+  if (activeEm == 4 && !blinking) { ew = 40; eh = 48; }
+  if (activeEm == 6) { eh = 16; }
+
+  u8g2.drawRBox(lx - ew/2, cy - eh/2, ew, eh, blinking ? 1 : 11);
+  u8g2.drawRBox(rx - ew/2, cy - eh/2, ew, eh, blinking ? 1 : 11);
+
+  if (!blinking) {
+    if (activeEm == 0 || activeEm == 4 || activeEm == 2) {
+      int rGlare = (activeEm == 4) ? 3 : 5;
+      u8g2.setDrawColor(0);
+      u8g2.drawDisc(lx - 7 + (int)(eyeX * 0.3), cy - 8 + (int)(eyeY * 0.3), rGlare);
+      u8g2.drawDisc(rx - 7 + (int)(eyeX * 0.3), cy - 8 + (int)(eyeY * 0.3), rGlare);
+      u8g2.setDrawColor(1);
+    }
+
+    if (activeEm == 1) {
+      u8g2.setDrawColor(0);
+      u8g2.drawDisc(lx, cy + 23, 21);
+      u8g2.drawDisc(rx, cy + 23, 21);
+      u8g2.setDrawColor(1);
+    } else if (activeEm == 2) {
+      u8g2.setDrawColor(0);
+      u8g2.drawBox(lx - 20, cy + 12, 40, 14);
+      u8g2.drawBox(rx - 20, cy + 12, 40, 14);
+      u8g2.setDrawColor(1);
+    } else if (activeEm == 3) {
+      u8g2.setDrawColor(0);
+      u8g2.drawBox(lx - 20, cy - 24, 40, 14);
+      u8g2.setDrawColor(1);
+    } else if (activeEm == 4) {
+      u8g2.drawLine(lx - 14, cy - 28, lx + 14, cy - 28);
+      u8g2.drawLine(rx - 14, cy - 28, rx + 14, cy - 28);
+    } else if (activeEm == 5) {
+      u8g2.setDrawColor(0);
+      u8g2.drawTriangle(lx - 20, cy - 24, lx + 6, cy - 24, lx - 20, cy - 6);
+      u8g2.drawTriangle(rx + 20, cy - 24, rx - 6, cy - 24, rx + 20, cy - 6);
+      u8g2.setDrawColor(1);
+    } else if (activeEm == 6) {
+      u8g2.setDrawColor(0);
+      u8g2.drawBox(lx - 20, cy - 14, 40, 8);
+      u8g2.drawBox(rx - 20, cy - 14, 40, 8);
+      u8g2.setDrawColor(1);
+    }
   }
 }
 
@@ -434,7 +544,7 @@ void drawClock() {
   struct tm t;
   if (!getLocalTime(&t)) {
     u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-    u8g2.drawStr(15, 35, "Синхронизация...");
+    u8g2.drawUTF8(15, 35, "Синхронизация...");
     return;
   }
   char tStr[10], dStr[16];
@@ -484,6 +594,7 @@ void setup() {
   hfToken = prefs.getString("hf", "");
   cityLat = prefs.getString("lat", "47.23");
   cityLon = prefs.getString("lon", "38.90");
+  volumeLevel = prefs.getInt("vol", 19);
 
   wavBuffer = (uint8_t*)ps_malloc(44 + SAMPLE_RATE * 2 * maxRecSec);
   if (!wavBuffer) {
@@ -493,8 +604,8 @@ void setup() {
 
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-  u8g2.drawStr(5, 25, "Сеть: ESP32-Pet-Setup");
-  u8g2.drawStr(5, 45, "Подключение Wi-Fi...");
+  u8g2.drawUTF8(5, 25, "Сеть: ESP32-Pet-Setup");
+  u8g2.drawUTF8(5, 45, "Подключение Wi-Fi...");
   u8g2.sendBuffer();
 
   WiFiManager wm;
@@ -515,7 +626,9 @@ void setup() {
   server.on("/chat", HTTP_POST, handleWebChat);
   server.begin();
 
+  lastActivity = millis();
   setLed(0, 0, 15);
+  setEmotion(1, 4500);
   showBanner("IP: " + WiFi.localIP().toString(), 4500);
 }
 
@@ -530,6 +643,7 @@ void loop() {
 
   if (curTouch == HIGH && lastTouch == LOW) {
     downTime = millis();
+    lastActivity = millis();
   }
   if (curTouch == LOW && lastTouch == HIGH) {
     unsigned long dur = millis() - downTime;
@@ -544,12 +658,15 @@ void loop() {
   lastTouch = curTouch;
 
   if (tapCount > 0 && (millis() - lastRelease > 320)) {
+    lastActivity = millis();
     if (tapCount == 1) {
       currentScreen = (currentScreen + 1) % 4;
     } else if (tapCount == 2) {
       radioPlaying = !radioPlaying;
       if (radioPlaying) {
+        audio.setVolume(volumeLevel);
         audio.connecttohost(stations[currentStation].url);
+        setEmotion(1, 2500);
         showBanner(stations[currentStation].name);
       } else {
         audio.stopSong();
@@ -557,7 +674,7 @@ void loop() {
       }
     } else if (tapCount >= 3) {
       currentScreen = 0;
-      emotion = 1;
+      setEmotion(1, 3000);
       setLed(0, 50, 10);
       showBanner("Мур-мур!", 2000);
     }
@@ -568,8 +685,11 @@ void loop() {
     timerEndMillis = 0;
     if (radioPlaying) audio.stopSong();
     setLed(60, 0, 0);
+    setEmotion(4, 5000);
+    audio.setVolume(21);
     audio.connecttospeech("Время вышло! Таймер сработал.", "ru");
     while (audio.isRunning()) { audio.loop(); delay(1); }
+    audio.setVolume(volumeLevel);
     if (radioPlaying) audio.connecttohost(stations[currentStation].url);
     setLed(0, 0, 15);
   }
@@ -579,8 +699,9 @@ void loop() {
     if (t.tm_hour == alarmHour && t.tm_min == alarmMin && !alarmTriggeredToday) {
       alarmTriggeredToday = true;
       radioPlaying = true;
-      audio.setVolume(16);
+      audio.setVolume(20);
       audio.connecttohost(stations[currentStation].url);
+      setEmotion(1, 5000);
       showBanner("Будильник!", 5000);
     }
     if (t.tm_min != alarmMin) alarmTriggeredToday = false;
@@ -593,7 +714,6 @@ void loop() {
 
   static unsigned long lastFrame = 0;
   if (millis() - lastFrame > 33) {
-    if (emotion == 1 && millis() > bannerUntil) emotion = 0;
     u8g2.clearBuffer();
     switch (currentScreen) {
       case 0: drawEyes(); break;
@@ -606,7 +726,7 @@ void loop() {
       u8g2.drawBox(0, 50, 128, 14);
       u8g2.setDrawColor(1);
       u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-      u8g2.drawStr(2, 62, statusBanner.c_str());
+      u8g2.drawUTF8(2, 62, statusBanner.c_str());
     }
     u8g2.sendBuffer();
     lastFrame = millis();
