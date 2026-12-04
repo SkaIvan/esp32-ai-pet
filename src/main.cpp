@@ -42,8 +42,6 @@ String cityLon = "38.90";
 int volumeLevel = 19;
 String lastDebugMsg = "Пока нет запросов";
 
-const char* PROXY_URL = "https://yandexcloud.net";
-
 struct Station { const char* name; const char* url; };
 Station stations[] = {
   {"Европа Плюс", "http://hostingradio.ru"},
@@ -67,6 +65,7 @@ float curTemp = 0; int curHum = 0; int curCode = 0;
 float maxTemp[3], minTemp[3]; int dailyCode[3];
 String dayNames[3] = {"Сег", "Зав", "Псл"};
 unsigned long lastWeatherUpdate = 0;
+bool weatherFirstDone = false;
 unsigned long timerEndMillis = 0;
 int alarmHour = -1, alarmMin = -1;
 bool alarmTriggeredToday = false;
@@ -105,7 +104,7 @@ void updateWeather() {
   WiFiClientSecure wClient;
   wClient.setInsecure();
   HTTPClient http;
-  http.setTimeout(10000);
+  http.setTimeout(8000);
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   String url = "https://open-meteo.com" + cityLat + "&longitude=" + cityLon +
                "&current=temperature_2m,relative_humidity_2m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=Europe%2FMoscow&forecast_days=3";
@@ -223,20 +222,31 @@ String askGigaChat(String userPrompt) {
   client.setInsecure();
   HTTPClient http;
   http.setTimeout(15000);
+  http.setReuse(false);
 
-  http.begin(client, String(PROXY_URL) + "?action=oauth");
-  http.addHeader("Content-Type", "application/json");
+  http.begin(client, "https://sberbank.ru");
+  http.addHeader("Content-Type", "application/x-www-form-urlencoded");
+  http.addHeader("Accept", "application/json");
+  http.addHeader("User-Agent", "Mozilla/5.0");
+
+  char rquid[37];
+  snprintf(rquid, sizeof(rquid), "%08x-%04x-4%03x-8%03x-%012llx",
+           (uint32_t)esp_random(), (uint16_t)esp_random(), (uint16_t)esp_random() & 0x0FFF,
+           (uint16_t)esp_random() & 0x0FFF, ((uint64_t)esp_random() << 32) | esp_random());
+  http.addHeader("RqUID", rquid);
   http.addHeader("Authorization", "Basic " + gigaKey);
 
   String accessToken = "";
-  int authCode = http.POST("{}");
+  int authCode = http.POST("scope=GIGACHAT_API_PERS");
   String authResp = http.getString();
   if (authCode == 200) {
     JsonDocument doc;
     deserializeJson(doc, authResp);
     accessToken = doc["access_token"].as<String>();
   } else {
-    lastDebugMsg = "OAuth HTTP " + String(authCode) + " (" + http.errorToString(authCode) + "): " + authResp.substring(0, 180);
+    char errBuf[100] = {0};
+    client.lastError(errBuf, sizeof(errBuf));
+    lastDebugMsg = "Auth " + String(authCode) + " (" + http.errorToString(authCode) + ") SSL: " + String(errBuf) + " | " + authResp.substring(0, 120);
   }
   http.end();
   if (accessToken == "" || accessToken == "null") return "[SAD] Ошибка ГигаЧат код " + String(authCode);
@@ -245,8 +255,11 @@ String askGigaChat(String userPrompt) {
   chatClient.setInsecure();
   HTTPClient chatHttp;
   chatHttp.setTimeout(15000);
-  chatHttp.begin(chatClient, String(PROXY_URL) + "?action=chat");
+  chatHttp.setReuse(false);
+  chatHttp.begin(chatClient, "https://sberbank.ru");
   chatHttp.addHeader("Content-Type", "application/json");
+  chatHttp.addHeader("Accept", "application/json");
+  chatHttp.addHeader("User-Agent", "Mozilla/5.0");
   chatHttp.addHeader("Authorization", "Bearer " + accessToken);
 
   JsonDocument reqDoc;
@@ -273,7 +286,7 @@ String askGigaChat(String userPrompt) {
     reply = resDoc["choices"][0]["message"]["content"].as<String>();
     lastDebugMsg = "OK: " + reply;
   } else {
-    lastDebugMsg = "Chat HTTP " + String(chatCode) + " (" + chatHttp.errorToString(chatCode) + "): " + chatResp.substring(0, 180);
+    lastDebugMsg = "Chat " + String(chatCode) + " (" + chatHttp.errorToString(chatCode) + "): " + chatResp.substring(0, 150);
     reply = "[SAD] Ошибка ответа ИИ код " + String(chatCode);
   }
   chatHttp.end();
@@ -613,7 +626,7 @@ void drawWeather3Days() {
 
 void setup() {
   Serial.begin(115200);
-  pinMode(TOUCH_PIN, INPUT);
+  pinMode(TOUCH_PIN, INPUT_PULLDOWN);
   pinMode(BOOT_PIN, INPUT_PULLUP);
   led.begin();
   setLed(30, 20, 0);
@@ -653,7 +666,6 @@ void setup() {
 
   WiFi.setSleep(false);
   configTime(3 * 3600, 0, "pool.ntp.org", "time.nist.gov");
-  updateWeather();
   initMic();
 
   audio.setPinout(I2S_SPK_BCLK, I2S_SPK_LRC, I2S_SPK_DOUT);
@@ -675,6 +687,12 @@ void loop() {
   server.handleClient();
   if (radioPlaying) audio.loop();
 
+  if (!weatherFirstDone && millis() > 6000) {
+    weatherFirstDone = true;
+    updateWeather();
+    lastWeatherUpdate = millis();
+  }
+
   static bool lastTouch = LOW;
   static unsigned long downTime = 0, lastRelease = 0;
   static int tapCount = 0;
@@ -686,10 +704,10 @@ void loop() {
   }
   if (curTouch == LOW && lastTouch == HIGH) {
     unsigned long dur = millis() - downTime;
-    if (dur >= 650) {
+    if (dur >= 650 && dur < 10000) {
       tapCount = 0;
       runVoiceInteraction();
-    } else {
+    } else if (dur < 650) {
       tapCount++;
       lastRelease = millis();
     }
