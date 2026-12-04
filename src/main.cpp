@@ -238,7 +238,7 @@ String askGigaChat(String userPrompt) {
     deserializeJson(doc, authResp);
     accessToken = doc["access_token"].as<String>();
   } else {
-    lastDebugMsg = "OAuth HTTP " + String(authCode) + " (" + http.errorToString(authCode) + "): " + authResp.substring(0, 180) + " | Heap: " + String(ESP.getFreeHeap());
+    lastDebugMsg = "OAuth HTTP " + String(authCode) + " (" + http.errorToString(authCode) + "): " + authResp.substring(0, 180) + " | DNS: " + WiFi.dnsIP().toString();
   }
   http.end();
   if (accessToken == "" || accessToken == "null") return "[SAD] Ошибка ГигаЧат код " + String(authCode);
@@ -406,7 +406,7 @@ void runVoiceInteraction() {
 
   int whisperCode = 0;
   String text = speechToText(wavBuf, len, whisperCode);
-  free(wavBuf); // Освобождаем память до запроса к GigaChat!
+  free(wavBuf);
 
   if (text.length() < 2) {
     setEmotion(5, 3000);
@@ -654,6 +654,8 @@ void setup() {
   }
 
   WiFi.setSleep(false);
+  WiFi.config(WiFi.localIP(), WiFi.gatewayIP(), WiFi.subnetMask(), IPAddress(77, 88, 8, 8), IPAddress(8, 8, 8, 8));
+
   configTime(3 * 3600, 0, "pool.ntp.org", "time.nist.gov");
   updateWeather();
   initMic();
