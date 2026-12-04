@@ -9,7 +9,7 @@
 #include <U8g2lib.h>
 #include <Wire.h>
 #include <time.h>
-#include <driver/i2s.h>
+#include <driver/i2s_std.h>
 #include <Adafruit_NeoPixel.h>
 #include "Audio.h"
 
@@ -26,7 +26,6 @@
 #define I2S_MIC_SCK 15
 #define I2S_MIC_WS  16
 #define I2S_MIC_SD  17
-#define MIC_PORT I2S_NUM_1
 
 U8G2_SSD1306_128X64_NONAME_F_SW_I2C u8g2(U8G2_R0, I2C_SCL, I2C_SDA, U8X8_PIN_NONE);
 Adafruit_NeoPixel led(1, RGB_PIN, NEO_GRB + NEO_KHZ800);
@@ -34,6 +33,7 @@ Audio audio;
 Preferences prefs;
 WebServer server(80);
 WiFiManager wm;
+i2s_chan_handle_t rx_handle = NULL;
 
 String gigaKey = "";
 String hfToken = "";
@@ -127,25 +127,23 @@ void updateWeather() {
   }
 }
 void initMic() {
-  i2s_config_t cfg = {
-    .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
-    .sample_rate = SAMPLE_RATE,
-    .bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT,
-    .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,
-    .communication_format = I2S_COMM_FORMAT_STAND_I2S,
-    .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
-    .dma_buf_count = 8,
-    .dma_buf_len = 512,
-    .use_apll = false
+  i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_1, I2S_ROLE_MASTER);
+  i2s_new_channel(&chan_cfg, NULL, &rx_handle);
+  i2s_std_config_t std_cfg = {
+    .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(SAMPLE_RATE),
+    .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO),
+    .gpio_cfg = {
+      .mclk = I2S_GPIO_UNUSED,
+      .bclk = (gpio_num_t)I2S_MIC_SCK,
+      .ws = (gpio_num_t)I2S_MIC_WS,
+      .dout = I2S_GPIO_UNUSED,
+      .din = (gpio_num_t)I2S_MIC_SD,
+      .invert_flags = { .mclk_inv = false, .bclk_inv = false, .ws_inv = false }
+    }
   };
-  i2s_pin_config_t pins = {
-    .bck_io_num = I2S_MIC_SCK,
-    .ws_io_num = I2S_MIC_WS,
-    .data_out_num = I2S_PIN_NO_CHANGE,
-    .data_in_num = I2S_MIC_SD
-  };
-  i2s_driver_install(MIC_PORT, &cfg, 0, NULL);
-  i2s_set_pin(MIC_PORT, &pins);
+  std_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT;
+  i2s_channel_init_std_mode(rx_handle, &std_cfg);
+  i2s_channel_enable(rx_handle);
 }
 
 void writeWavHeader(uint8_t* buf, uint32_t dataBytes) {
@@ -168,7 +166,7 @@ void writeWavHeader(uint8_t* buf, uint32_t dataBytes) {
 }
 
 size_t recordAudio(uint8_t* buf, uint32_t maxBytes, bool waitButtonRelease) {
-  if (!buf) return 0;
+  if (!buf || !rx_handle) return 0;
   int32_t rawBuf[128];
   size_t bytesRead = 0;
   uint32_t pcmOffset = 44;
@@ -178,7 +176,7 @@ size_t recordAudio(uint8_t* buf, uint32_t maxBytes, bool waitButtonRelease) {
   while (pcmOffset + 512 < maxBytes) {
     if (waitButtonRelease && digitalRead(TOUCH_PIN) == LOW && (millis() - startRec > 700)) break;
     if (!waitButtonRelease && (millis() - startRec > 4000)) break;
-    i2s_read(MIC_PORT, rawBuf, sizeof(rawBuf), &bytesRead, 100);
+    i2s_channel_read(rx_handle, rawBuf, sizeof(rawBuf), &bytesRead, 100);
     int samples = bytesRead / 4;
     for (int i = 0; i < samples; i++) {
       int16_t sample16 = (int16_t)(rawBuf[i] >> 13);
@@ -238,7 +236,7 @@ String askGigaChat(String userPrompt) {
     deserializeJson(doc, authResp);
     accessToken = doc["access_token"].as<String>();
   } else {
-    lastDebugMsg = "OAuth HTTP " + String(authCode) + " (" + http.errorToString(authCode) + "): " + authResp.substring(0, 180) + " | DNS: " + WiFi.dnsIP().toString();
+    lastDebugMsg = "OAuth HTTP " + String(authCode) + " (" + http.errorToString(authCode) + "): " + authResp.substring(0, 180);
   }
   http.end();
   if (accessToken == "" || accessToken == "null") return "[SAD] Ошибка ГигаЧат код " + String(authCode);
@@ -654,8 +652,6 @@ void setup() {
   }
 
   WiFi.setSleep(false);
-  WiFi.config(WiFi.localIP(), WiFi.gatewayIP(), WiFi.subnetMask(), IPAddress(77, 88, 8, 8), IPAddress(8, 8, 8, 8));
-
   configTime(3 * 3600, 0, "pool.ntp.org", "time.nist.gov");
   updateWeather();
   initMic();
