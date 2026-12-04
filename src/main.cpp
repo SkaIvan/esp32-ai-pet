@@ -72,8 +72,7 @@ int alarmHour = -1, alarmMin = -1;
 bool alarmTriggeredToday = false;
 
 #define SAMPLE_RATE 16000
-int maxRecSec = 6;
-uint8_t* wavBuffer = nullptr;
+int maxRecSec = 4;
 int16_t maxMicPeak = 0;
 
 void setLed(uint8_t r, uint8_t g, uint8_t b) {
@@ -168,29 +167,28 @@ void writeWavHeader(uint8_t* buf, uint32_t dataBytes) {
   memcpy(buf + 40, &dataBytes, 4);
 }
 
-size_t recordAudio(bool waitButtonRelease) {
-  if (!wavBuffer) return 0;
+size_t recordAudio(uint8_t* buf, uint32_t maxBytes, bool waitButtonRelease) {
+  if (!buf) return 0;
   int32_t rawBuf[128];
   size_t bytesRead = 0;
   uint32_t pcmOffset = 44;
-  uint32_t maxBytes = 44 + SAMPLE_RATE * 2 * maxRecSec;
   unsigned long startRec = millis();
   maxMicPeak = 0;
 
   while (pcmOffset + 512 < maxBytes) {
     if (waitButtonRelease && digitalRead(TOUCH_PIN) == LOW && (millis() - startRec > 700)) break;
-    if (!waitButtonRelease && (millis() - startRec > 4500)) break;
+    if (!waitButtonRelease && (millis() - startRec > 4000)) break;
     i2s_read(MIC_PORT, rawBuf, sizeof(rawBuf), &bytesRead, 100);
     int samples = bytesRead / 4;
     for (int i = 0; i < samples; i++) {
       int16_t sample16 = (int16_t)(rawBuf[i] >> 13);
       int16_t absVal = abs(sample16);
       if (absVal > maxMicPeak) maxMicPeak = absVal;
-      wavBuffer[pcmOffset++] = sample16 & 0xFF;
-      wavBuffer[pcmOffset++] = (sample16 >> 8) & 0xFF;
+      buf[pcmOffset++] = sample16 & 0xFF;
+      buf[pcmOffset++] = (sample16 >> 8) & 0xFF;
     }
   }
-  writeWavHeader(wavBuffer, pcmOffset - 44);
+  writeWavHeader(buf, pcmOffset - 44);
   return pcmOffset;
 }
 
@@ -380,9 +378,18 @@ void runVoiceInteraction() {
   u8g2.drawUTF8(22, 35, "Слушаю вас...");
   u8g2.sendBuffer();
 
-  size_t len = recordAudio(true);
+  uint32_t maxBytes = 44 + SAMPLE_RATE * 2 * maxRecSec;
+  uint8_t* wavBuf = (uint8_t*)malloc(maxBytes);
+  if (!wavBuf) {
+    showBanner("Мало памяти RAM", 2500);
+    setLed(0, 0, 15);
+    return;
+  }
+
+  size_t len = recordAudio(wavBuf, maxBytes, true);
 
   if (maxMicPeak < 15) {
+    free(wavBuf);
     setEmotion(5, 3000);
     showBanner("Микрофон: тишина", 3000);
     if (wasRadio) audio.connecttohost(stations[currentStation].url);
@@ -398,7 +405,9 @@ void runVoiceInteraction() {
   u8g2.sendBuffer();
 
   int whisperCode = 0;
-  String text = speechToText(wavBuffer, len, whisperCode);
+  String text = speechToText(wavBuf, len, whisperCode);
+  free(wavBuf); // Освобождаем память до запроса к GigaChat!
+
   if (text.length() < 2) {
     setEmotion(5, 3000);
     if (whisperCode == -1) showBanner("Нет HF токена!", 3000);
@@ -633,12 +642,6 @@ void setup() {
   cityLon = prefs.getString("lon", "38.90");
   volumeLevel = prefs.getInt("vol", 19);
 
-  wavBuffer = (uint8_t*)ps_malloc(44 + SAMPLE_RATE * 2 * maxRecSec);
-  if (!wavBuffer) {
-    maxRecSec = 3;
-    wavBuffer = (uint8_t*)malloc(44 + SAMPLE_RATE * 2 * maxRecSec);
-  }
-
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_6x13_t_cyrillic);
   u8g2.drawUTF8(5, 25, "Сеть: ESP32-Pet-Setup");
@@ -650,6 +653,7 @@ void setup() {
     ESP.restart();
   }
 
+  WiFi.setSleep(false);
   configTime(3 * 3600, 0, "pool.ntp.org", "time.nist.gov");
   updateWeather();
   initMic();
