@@ -16,7 +16,7 @@
 
 #define I2C_SDA 8
 #define I2C_SCL 9
-#define TOUCH_PIN 4
+#define TOUCH_PIN 14
 #define BOOT_PIN 0
 #define RGB_PIN 48
 
@@ -219,20 +219,17 @@ String speechToText(uint8_t* data, size_t len, int &httpCodeOut) {
 }
 
 String askAI(String userPrompt) {
-  if (hfToken.length() < 5) return "[SAD] Не задан токен HuggingFace.";
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
   http.setTimeout(20000);
 
-  http.begin(client, "https://huggingface.co");
+  http.begin(client, "https://pollinations.ai");
   http.addHeader("Content-Type", "application/json");
-  http.addHeader("Authorization", "Bearer " + hfToken);
   http.addHeader("User-Agent", "Mozilla/5.0");
 
   JsonDocument reqDoc;
-  reqDoc["model"] = "Qwen/Qwen2.5-72B-Instruct";
-  reqDoc["max_tokens"] = 180;
+  reqDoc["model"] = "openai";
   JsonArray msgs = reqDoc["messages"].to<JsonArray>();
 
   JsonObject sys = msgs.add<JsonObject>();
