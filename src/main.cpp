@@ -103,23 +103,29 @@ String getWeatherDesc(int code) {
 
 void updateWeather() {
   if (WiFi.status() != WL_CONNECTED) return;
+  WiFiClientSecure wClient;
+  wClient.setInsecure();
   HTTPClient http;
-  String url = "http://open-meteo.com" + cityLat + "&longitude=" + cityLon +
+  http.setTimeout(10000);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  String url = "https://open-meteo.com" + cityLat + "&longitude=" + cityLon +
                "&current=temperature_2m,relative_humidity_2m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=Europe%2FMoscow&forecast_days=3";
-  http.begin(url);
-  if (http.GET() == 200) {
-    JsonDocument doc;
-    deserializeJson(doc, http.getString());
-    curTemp = doc["current"]["temperature_2m"];
-    curHum = doc["current"]["relative_humidity_2m"];
-    curCode = doc["current"]["weather_code"];
-    for (int i = 0; i < 3; i++) {
-      maxTemp[i] = doc["daily"]["temperature_2m_max"][i];
-      minTemp[i] = doc["daily"]["temperature_2m_min"][i];
-      dailyCode[i] = doc["daily"]["weather_code"][i];
+  if (http.begin(wClient, url)) {
+    int code = http.GET();
+    if (code == 200) {
+      JsonDocument doc;
+      deserializeJson(doc, http.getString());
+      curTemp = doc["current"]["temperature_2m"] | 0.0f;
+      curHum = doc["current"]["relative_humidity_2m"] | 0;
+      curCode = doc["current"]["weather_code"] | 0;
+      for (int i = 0; i < 3; i++) {
+        maxTemp[i] = doc["daily"]["temperature_2m_max"][i] | 0.0f;
+        minTemp[i] = doc["daily"]["temperature_2m_min"][i] | 0.0f;
+        dailyCode[i] = doc["daily"]["weather_code"][i] | 0;
+      }
     }
+    http.end();
   }
-  http.end();
 }
 void initMic() {
   i2s_config_t cfg = {
@@ -196,7 +202,6 @@ String speechToText(uint8_t* data, size_t len, int &httpCodeOut) {
   }
   WiFiClientSecure client;
   client.setInsecure();
-  client.setBufferSizes(1024, 1024);
   HTTPClient http;
   http.setTimeout(20000);
   http.begin(client, "https://huggingface.co");
@@ -220,7 +225,6 @@ String askGigaChat(String userPrompt) {
   if (gigaKey.length() < 10) return "[SAD] Не задан ключ ГигаЧат в настройках.";
   WiFiClientSecure client;
   client.setInsecure();
-  client.setBufferSizes(1024, 1024);
   HTTPClient http;
   http.setTimeout(15000);
 
@@ -243,7 +247,6 @@ String askGigaChat(String userPrompt) {
 
   WiFiClientSecure chatClient;
   chatClient.setInsecure();
-  chatClient.setBufferSizes(1024, 1024);
   HTTPClient chatHttp;
   chatHttp.setTimeout(15000);
   chatHttp.begin(chatClient, String(PROXY_URL) + "?action=chat");
