@@ -41,7 +41,6 @@ String cityLat = "47.23";
 String cityLon = "38.90";
 int volumeLevel = 19;
 String lastDebugMsg = "Пока нет запросов";
-bool touchActiveLevel = HIGH;
 
 struct Station { const char* name; const char* url; };
 Station stations[] = {
@@ -76,7 +75,7 @@ int maxRecSec = 4;
 int16_t maxMicPeak = 0;
 
 bool isTouched() {
-  return digitalRead(TOUCH_PIN) == touchActiveLevel;
+  return digitalRead(TOUCH_PIN) == HIGH;
 }
 
 void setLed(uint8_t r, uint8_t g, uint8_t b) {
@@ -249,9 +248,8 @@ String askAI(String userPrompt) {
   int chatCode = http.POST(body);
   String chatResp = http.getString();
   if (chatCode == 200) {
-    JsonDocument resDoc;
-    deserializeJson(resDoc, chatResp);
-    reply = resDoc["choices"][0]["message"]["content"].as<String>();
+    reply = chatResp;
+    reply.trim();
     lastDebugMsg = "OK: " + reply;
   } else {
     lastDebugMsg = "AI " + String(chatCode) + " (" + http.errorToString(chatCode) + "): " + chatResp.substring(0, 180);
@@ -409,6 +407,7 @@ void handleWebRoot() {
                 "button{background:#2ea043;border:none;font-weight:bold;cursor:pointer}.box{background:#1e1e1e;padding:10px;border-radius:8px;font-size:13px;word-break:break-all}"
                 ".row{display:flex;gap:6px}.row button{flex:1;background:#30363d}</style></head><body>"
                 "<h2>Управление ИИ-Питомцем</h2>"
+                "<p style='font-size:13px;color:#aaa'>Состояние пина кнопки (GPIO 14): <b>" + String(digitalRead(TOUCH_PIN)) + "</b></p>"
                 "<div class='row'>"
                 "<button onclick=\"location.href='/scr?s=0'\">Глазки</button>"
                 "<button onclick=\"location.href='/scr?s=1'\">Часы</button>"
@@ -609,7 +608,7 @@ void drawWeather3Days() {
 void setup() {
   Serial.begin(115200);
   gpio_reset_pin((gpio_num_t)TOUCH_PIN);
-  pinMode(TOUCH_PIN, INPUT);
+  pinMode(TOUCH_PIN, INPUT_PULLDOWN);
   pinMode(BOOT_PIN, INPUT_PULLUP);
   led.begin();
   setLed(30, 20, 0);
@@ -628,8 +627,6 @@ void setup() {
     delay(1500);
     setLed(30, 20, 0);
   }
-
-  touchActiveLevel = (digitalRead(TOUCH_PIN) == LOW) ? HIGH : LOW;
 
   prefs.begin("ai-pet", false);
   hfToken = prefs.getString("hf", "");
