@@ -41,7 +41,6 @@ String cityLat = "47.23";
 String cityLon = "38.90";
 int volumeLevel = 19;
 String lastDebugMsg = "Пока нет запросов";
-int totalTouchTriggers = 0;
 
 struct Station { const char* name; const char* url; };
 Station stations[] = {
@@ -74,6 +73,10 @@ bool alarmTriggeredToday = false;
 #define SAMPLE_RATE 16000
 int maxRecSec = 4;
 int16_t maxMicPeak = 0;
+
+bool isTouched() {
+  return digitalRead(TOUCH_PIN) == HIGH;
+}
 
 void setLed(uint8_t r, uint8_t g, uint8_t b) {
   led.setPixelColor(0, led.Color(r, g, b));
@@ -162,7 +165,7 @@ void writeWavHeader(uint8_t* buf, uint32_t dataBytes) {
   memcpy(buf + 40, &dataBytes, 4);
 }
 
-size_t recordAudio(uint8_t* buf, uint32_t maxBytes) {
+size_t recordAudio(uint8_t* buf, uint32_t maxBytes, bool waitButtonRelease) {
   if (!buf || !rx_handle) return 0;
   int32_t rawBuf[128];
   size_t bytesRead = 0;
@@ -171,7 +174,8 @@ size_t recordAudio(uint8_t* buf, uint32_t maxBytes) {
   maxMicPeak = 0;
 
   while (pcmOffset + 512 < maxBytes) {
-    if (millis() - startRec > 3800) break;
+    if (waitButtonRelease && !isTouched() && (millis() - startRec > 700)) break;
+    if (!waitButtonRelease && (millis() - startRec > 3800)) break;
     i2s_channel_read(rx_handle, rawBuf, sizeof(rawBuf), &bytesRead, 100);
     int samples = bytesRead / 4;
     for (int i = 0; i < samples; i++) {
@@ -215,49 +219,63 @@ String speechToText(uint8_t* data, size_t len, int &httpCodeOut) {
 
 String askAI(String userPrompt) {
   if (hfToken.length() < 5) return "[SAD] Не задан токен HuggingFace.";
-  WiFiClientSecure client;
-  client.setInsecure();
-  HTTPClient http;
-  http.setTimeout(20000);
 
-  http.begin(client, "https://huggingface.co");
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("Authorization", "Bearer " + hfToken);
-  http.addHeader("User-Agent", "Mozilla/5.0");
+  const char* models[] = {
+    "HuggingFaceTB/SmolLM3-3B",
+    "Qwen/Qwen2.5-Coder-7B-Instruct",
+    "mistralai/Mistral-7B-Instruct-v0.3"
+  };
 
-  JsonDocument reqDoc;
-  reqDoc["model"] = "Qwen/Qwen2.5-7B-Instruct:hf-inference";
-  reqDoc["max_tokens"] = 180;
-  JsonArray msgs = reqDoc["messages"].to<JsonArray>();
+  int lastCode = 0;
+  String lastResp = "";
 
-  JsonObject sys = msgs.add<JsonObject>();
-  sys["role"] = "system";
-  sys["content"] = "Ты живой милый настольный робот-питомец. Отвечай кратко (1-2 предложения) по-русски без смайликов. "
-                   "В конце ответа добавь тег твоей эмоции: [HAPPY], [SURPRISED], [SAD] или [THINK]. "
-                   "Если пользователь просит действие, также добавь тег: "
-                   "[RADIO_ON], [RADIO_OFF], [RADIO_NEXT], [VOL_UP], [VOL_DOWN], [RAIN], [SCREEN_CLOCK], [SCREEN_WEATHER], [TIMER_5], [TIMER_15].";
+  for (int m = 0; m < 3; m++) {
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    http.setTimeout(20000);
 
-  JsonObject usr = msgs.add<JsonObject>();
-  usr["role"] = "user";
-  usr["content"] = userPrompt;
+    http.begin(client, "https://huggingface.co");
+    http.addHeader("Content-Type", "application/json");
+    http.addHeader("Authorization", "Bearer " + hfToken);
+    http.addHeader("User-Agent", "Mozilla/5.0");
 
-  String body;
-  serializeJson(reqDoc, body);
-  String reply = "[SAD] Не удалось получить ответ.";
-  int chatCode = http.POST(body);
-  String chatResp = http.getString();
-  if (chatCode == 200) {
-    JsonDocument resDoc;
-    deserializeJson(resDoc, chatResp);
-    reply = resDoc["choices"][0]["message"]["content"].as<String>();
-    reply.trim();
-    lastDebugMsg = "OK: " + reply;
-  } else {
-    lastDebugMsg = "AI " + String(chatCode) + " (" + http.errorToString(chatCode) + "): " + chatResp.substring(0, 180);
-    reply = "[SAD] Ошибка ИИ код " + String(chatCode);
+    JsonDocument reqDoc;
+    reqDoc["model"] = models[m];
+    reqDoc["max_tokens"] = 180;
+    JsonArray msgs = reqDoc["messages"].to<JsonArray>();
+
+    JsonObject sys = msgs.add<JsonObject>();
+    sys["role"] = "system";
+    sys["content"] = "Ты живой милый настольный робот-питомец. Отвечай кратко (1-2 предложения) по-русски без смайликов. "
+                     "В конце ответа добавь тег твоей эмоции: [HAPPY], [SURPRISED], [SAD] или [THINK]. "
+                     "Если пользователь просит действие, также добавь тег: "
+                     "[RADIO_ON], [RADIO_OFF], [RADIO_NEXT], [VOL_UP], [VOL_DOWN], [RAIN], [SCREEN_CLOCK], [SCREEN_WEATHER], [TIMER_5], [TIMER_15].";
+
+    JsonObject usr = msgs.add<JsonObject>();
+    usr["role"] = "user";
+    usr["content"] = userPrompt;
+
+    String body;
+    serializeJson(reqDoc, body);
+    lastCode = http.POST(body);
+    lastResp = http.getString();
+    http.end();
+
+    if (lastCode == 200) {
+      JsonDocument resDoc;
+      deserializeJson(resDoc, lastResp);
+      String reply = resDoc["choices"][0]["message"]["content"].as<String>();
+      int thinkEnd = reply.indexOf("</think>");
+      if (thinkEnd >= 0) reply = reply.substring(thinkEnd + 8);
+      reply.trim();
+      lastDebugMsg = "OK (" + String(models[m]) + "): " + reply;
+      return reply;
+    }
   }
-  http.end();
-  return reply;
+
+  lastDebugMsg = "AI " + String(lastCode) + ": " + lastResp.substring(0, 180);
+  return "[SAD] Ошибка ИИ код " + String(lastCode);
 }
 void handleAiResponse(String rawReply) {
   bool resumeRadioAfter = false;
@@ -353,7 +371,7 @@ void runVoiceInteraction() {
   setLed(0, 0, 60);
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-  u8g2.drawUTF8(14, 35, "Говорите (4 сек)...");
+  u8g2.drawUTF8(22, 35, "Слушаю вас...");
   u8g2.sendBuffer();
 
   uint32_t maxBytes = 44 + SAMPLE_RATE * 2 * maxRecSec;
@@ -364,7 +382,7 @@ void runVoiceInteraction() {
     return;
   }
 
-  size_t len = recordAudio(wavBuf, maxBytes);
+  size_t len = recordAudio(wavBuf, maxBytes, true);
 
   if (maxMicPeak < 15) {
     free(wavBuf);
@@ -408,7 +426,6 @@ void handleWebRoot() {
                 "button{background:#2ea043;border:none;font-weight:bold;cursor:pointer}.box{background:#1e1e1e;padding:10px;border-radius:8px;font-size:13px;word-break:break-all}"
                 ".row{display:flex;gap:6px}.row button{flex:1;background:#30363d}</style></head><body>"
                 "<h2>Управление ИИ-Питомцем</h2>"
-                "<p style='font-size:13px;color:#aaa'>GPIO 14: <b>" + String(digitalRead(TOUCH_PIN)) + "</b> | Срабатываний кнопки: <b>" + String(totalTouchTriggers) + "</b></p>"
                 "<div class='row'>"
                 "<button onclick=\"location.href='/scr?s=0'\">Глазки</button>"
                 "<button onclick=\"location.href='/scr?s=1'\">Часы</button>"
@@ -676,40 +693,32 @@ void loop() {
     lastWeatherUpdate = millis();
   }
 
-  static int lastTouchState = -1;
-  static unsigned long lastEventTime = 0;
-  static int eventCount = 0;
+  static bool lastTouch = false;
+  static unsigned long downTime = 0;
+  static bool voiceTriggeredThisHold = false;
+  bool curTouch = isTouched();
 
-  int curState = digitalRead(TOUCH_PIN);
-  if (lastTouchState == -1) lastTouchState = curState;
-
-  if (curState != lastTouchState && (millis() - lastEventTime > 180)) {
-    lastTouchState = curState;
-    lastEventTime = millis();
+  if (curTouch && !lastTouch) {
+    downTime = millis();
+    voiceTriggeredThisHold = false;
     lastActivity = millis();
-    eventCount++;
-    totalTouchTriggers++;
   }
 
-  if (eventCount > 0 && (millis() - lastEventTime > 450)) {
-    if (eventCount == 1) {
-      currentScreen = (currentScreen + 1) % 4;
-    } else if (eventCount == 2) {
-      runVoiceInteraction();
-    } else if (eventCount >= 3) {
-      radioPlaying = !radioPlaying;
-      if (radioPlaying) {
-        audio.setVolume(volumeLevel);
-        audio.connecttohost(stations[currentStation].url);
-        setEmotion(1, 2500);
-        showBanner(stations[currentStation].name);
-      } else {
-        audio.stopSong();
-        showBanner("Радио пауза");
-      }
-    }
-    eventCount = 0;
+  // Если держим палец дольше 1.3 сек — сразу запускаем голос
+  if (curTouch && !voiceTriggeredThisHold && (millis() - downTime >= 1300)) {
+    voiceTriggeredThisHold = true;
+    runVoiceInteraction();
   }
+
+  // Если отпустили палец быстрее 1.2 сек — мгновенно листаем экран!
+  if (!curTouch && lastTouch && !voiceTriggeredThisHold) {
+    unsigned long dur = millis() - downTime;
+    if (dur >= 30 && dur < 1200) {
+      lastActivity = millis();
+      currentScreen = (currentScreen + 1) % 4;
+    }
+  }
+  lastTouch = curTouch;
 
   if (timerEndMillis > 0 && millis() >= timerEndMillis) {
     timerEndMillis = 0;
@@ -751,7 +760,7 @@ void loop() {
       case 2: drawWeatherToday(); break;
       case 3: drawWeather3Days(); break;
     }
-    if (curState == HIGH) {
+    if (curTouch) {
       u8g2.drawDisc(123, 4, 3);
     }
     if (millis() < bannerUntil) {
