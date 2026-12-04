@@ -38,6 +38,7 @@ String hfToken = "";
 String cityLat = "47.23";
 String cityLon = "38.90";
 int volumeLevel = 19;
+String lastDebugMsg = "Пока нет запросов";
 
 struct Station { const char* name; const char* url; };
 Station stations[] = {
@@ -196,6 +197,7 @@ String speechToText(uint8_t* data, size_t len, int &httpCodeOut) {
   http.begin(client, "https://huggingface.co");
   http.addHeader("Authorization", "Bearer " + hfToken);
   http.addHeader("Content-Type", "audio/wav");
+  http.addHeader("User-Agent", "Mozilla/5.0");
 
   httpCodeOut = http.POST(data, len);
   String result = "";
@@ -219,6 +221,7 @@ String askGigaChat(String userPrompt) {
   http.begin(client, "https://sberbank.ru");
   http.addHeader("Content-Type", "application/x-www-form-urlencoded");
   http.addHeader("Accept", "application/json");
+  http.addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
 
   char rquid[37];
   snprintf(rquid, sizeof(rquid), "%08x-%04x-4%03x-8%03x-%012llx",
@@ -229,16 +232,21 @@ String askGigaChat(String userPrompt) {
 
   String accessToken = "";
   int authCode = http.POST("scope=GIGACHAT_API_PERS");
+  String authResp = http.getString();
   if (authCode == 200) {
     JsonDocument doc;
-    deserializeJson(doc, http.getString());
+    deserializeJson(doc, authResp);
     accessToken = doc["access_token"].as<String>();
+  } else {
+    lastDebugMsg = "Auth HTTP " + String(authCode) + ": " + authResp;
   }
   http.end();
   if (accessToken == "") return "[SAD] Ошибка ГигаЧат: код " + String(authCode);
 
   http.begin(client, "https://sberbank.ru");
   http.addHeader("Content-Type", "application/json");
+  http.addHeader("Accept", "application/json");
+  http.addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
   http.addHeader("Authorization", "Bearer " + accessToken);
 
   JsonDocument reqDoc;
@@ -258,11 +266,14 @@ String askGigaChat(String userPrompt) {
   serializeJson(reqDoc, body);
   String reply = "[SAD] Не удалось получить ответ.";
   int chatCode = http.POST(body);
+  String chatResp = http.getString();
   if (chatCode == 200) {
     JsonDocument resDoc;
-    deserializeJson(resDoc, http.getString());
+    deserializeJson(resDoc, chatResp);
     reply = resDoc["choices"][0]["message"]["content"].as<String>();
+    lastDebugMsg = "OK: " + reply;
   } else {
+    lastDebugMsg = "Chat HTTP " + String(chatCode) + ": " + chatResp;
     reply = "[SAD] Ошибка ответа ИИ: код " + String(chatCode);
   }
   http.end();
@@ -403,10 +414,10 @@ void handleWebRoot() {
   String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
                 "<title>ESP32 ИИ-Питомец</title><style>body{font-family:sans-serif;background:#121212;color:#eee;padding:15px}"
                 "input,button{width:100%;padding:10px;margin:6px 0;border-radius:8px;border:1px solid #444;background:#222;color:#fff;box-sizing:border-box}"
-                "button{background:#2ea043;border:none;font-weight:bold;cursor:pointer}</style></head><body>"
+                "button{background:#2ea043;border:none;font-weight:bold;cursor:pointer}.box{background:#1e1e1e;padding:10px;border-radius:8px;font-size:13px;word-break:break-all}</style></head><body>"
                 "<h2>Настройки ИИ-Питомца</h2>"
                 "<form action='/save' method='POST'>"
-                "GigaChat Auth Key:<input name='giga' value='" + gigaKey + "'>"
+                "GigaChat Auth Key (длина сейчас: " + String(gigaKey.length()) + "):<input name='giga' value='" + gigaKey + "'>"
                 "HuggingFace Token (hf_...):<input name='hf' value='" + hfToken + "'>"
                 "Громкость динамика (1..21):<input type='number' min='1' max='21' name='vol' value='" + String(volumeLevel) + "'>"
                 "Широта города (Lat):<input name='lat' value='" + cityLat + "'>"
@@ -416,6 +427,7 @@ void handleWebRoot() {
                 "<hr><h3>Быстрый чат / Команда текстом</h3>"
                 "<form action='/chat' method='POST'><input name='q' placeholder='Спроси что-нибудь или скажи: Включи радио'>"
                 "<button type='submit' style='background:#1f6feb'>Отправить</button></form>"
+                "<p><b>Последний ответ сервера:</b></p><div class='box'>" + lastDebugMsg + "</div>"
                 "</body></html>";
   server.send(200, "text/html", html);
 }
@@ -444,7 +456,7 @@ void handleWebSave() {
 void handleWebChat() {
   lastActivity = millis();
   String q = server.arg("q");
-  server.send(200, "text/html", "<meta charset='utf-8'><h3>Отправлено питомцу! <a href='/'>Назад</a></h3>");
+  server.send(200, "text/html", "<meta charset='utf-8'><h3>Отправлено! Обнови страницу <a href='/'>Назад</a> через 3 сек, чтобы увидеть ответ.</h3>");
   if (q.length() > 0) {
     if (radioPlaying) audio.stopSong();
     String reply = askGigaChat(q);
