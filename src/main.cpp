@@ -196,6 +196,7 @@ String speechToText(uint8_t* data, size_t len, int &httpCodeOut) {
   }
   WiFiClientSecure client;
   client.setInsecure();
+  client.setBufferSizes(1024, 1024);
   HTTPClient http;
   http.setTimeout(20000);
   http.begin(client, "https://huggingface.co");
@@ -219,6 +220,7 @@ String askGigaChat(String userPrompt) {
   if (gigaKey.length() < 10) return "[SAD] Не задан ключ ГигаЧат в настройках.";
   WiFiClientSecure client;
   client.setInsecure();
+  client.setBufferSizes(1024, 1024);
   HTTPClient http;
   http.setTimeout(15000);
 
@@ -234,14 +236,19 @@ String askGigaChat(String userPrompt) {
     deserializeJson(doc, authResp);
     accessToken = doc["access_token"].as<String>();
   } else {
-    lastDebugMsg = "OAuth HTTP " + String(authCode) + ": " + authResp.substring(0, 200);
+    lastDebugMsg = "OAuth HTTP " + String(authCode) + " (" + http.errorToString(authCode) + "): " + authResp.substring(0, 180) + " | Heap: " + String(ESP.getFreeHeap());
   }
   http.end();
   if (accessToken == "" || accessToken == "null") return "[SAD] Ошибка ГигаЧат код " + String(authCode);
 
-  http.begin(client, String(PROXY_URL) + "?action=chat");
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("Authorization", "Bearer " + accessToken);
+  WiFiClientSecure chatClient;
+  chatClient.setInsecure();
+  chatClient.setBufferSizes(1024, 1024);
+  HTTPClient chatHttp;
+  chatHttp.setTimeout(15000);
+  chatHttp.begin(chatClient, String(PROXY_URL) + "?action=chat");
+  chatHttp.addHeader("Content-Type", "application/json");
+  chatHttp.addHeader("Authorization", "Bearer " + accessToken);
 
   JsonDocument reqDoc;
   reqDoc["model"] = "GigaChat";
@@ -259,18 +266,18 @@ String askGigaChat(String userPrompt) {
   String body;
   serializeJson(reqDoc, body);
   String reply = "[SAD] Не удалось получить ответ.";
-  int chatCode = http.POST(body);
-  String chatResp = http.getString();
+  int chatCode = chatHttp.POST(body);
+  String chatResp = chatHttp.getString();
   if (chatCode == 200) {
     JsonDocument resDoc;
     deserializeJson(resDoc, chatResp);
     reply = resDoc["choices"][0]["message"]["content"].as<String>();
     lastDebugMsg = "OK: " + reply;
   } else {
-    lastDebugMsg = "Chat HTTP " + String(chatCode) + ": " + chatResp.substring(0, 200);
+    lastDebugMsg = "Chat HTTP " + String(chatCode) + " (" + chatHttp.errorToString(chatCode) + "): " + chatResp.substring(0, 180);
     reply = "[SAD] Ошибка ответа ИИ код " + String(chatCode);
   }
-  http.end();
+  chatHttp.end();
   return reply;
 }
 void handleAiResponse(String rawReply) {
