@@ -42,6 +42,8 @@ String cityLon = "38.90";
 int volumeLevel = 19;
 String lastDebugMsg = "Пока нет запросов";
 
+const char* PROXY_URL = "https://yandexcloud.net";
+
 struct Station { const char* name; const char* url; };
 Station stations[] = {
   {"Европа Плюс", "http://hostingradio.ru"},
@@ -213,30 +215,43 @@ String speechToText(uint8_t* data, size_t len, int &httpCodeOut) {
   return result;
 }
 
-String askAI(String userPrompt) {
-  if (hfToken.length() < 5) return "[SAD] Не задан токен HuggingFace в настройках.";
+String askGigaChat(String userPrompt) {
+  if (gigaKey.length() < 10) return "[SAD] Не задан ключ ГигаЧат в настройках.";
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
-  http.setTimeout(20000);
+  http.setTimeout(15000);
 
-  http.begin(client, "https://huggingface.co");
+  http.begin(client, String(PROXY_URL) + "?action=oauth");
   http.addHeader("Content-Type", "application/json");
-  http.addHeader("Authorization", "Bearer " + hfToken);
-  http.addHeader("User-Agent", "Mozilla/5.0");
+  http.addHeader("Authorization", "Basic " + gigaKey);
+
+  String accessToken = "";
+  int authCode = http.POST("{}");
+  String authResp = http.getString();
+  if (authCode == 200) {
+    JsonDocument doc;
+    deserializeJson(doc, authResp);
+    accessToken = doc["access_token"].as<String>();
+  } else {
+    lastDebugMsg = "OAuth HTTP " + String(authCode) + ": " + authResp.substring(0, 200);
+  }
+  http.end();
+  if (accessToken == "" || accessToken == "null") return "[SAD] Ошибка ГигаЧат код " + String(authCode);
+
+  http.begin(client, String(PROXY_URL) + "?action=chat");
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Authorization", "Bearer " + accessToken);
 
   JsonDocument reqDoc;
-  reqDoc["model"] = "Qwen/Qwen2.5-72B-Instruct";
-  reqDoc["max_tokens"] = 180;
+  reqDoc["model"] = "GigaChat";
   JsonArray msgs = reqDoc["messages"].to<JsonArray>();
-
   JsonObject sys = msgs.add<JsonObject>();
   sys["role"] = "system";
   sys["content"] = "Ты живой милый настольный робот-питомец. Отвечай кратко (1-2 предложения) по-русски без смайликов. "
                    "В конце ответа добавь тег твоей эмоции: [HAPPY], [SURPRISED], [SAD] или [THINK]. "
                    "Если пользователь просит действие, также добавь тег: "
                    "[RADIO_ON], [RADIO_OFF], [RADIO_NEXT], [VOL_UP], [VOL_DOWN], [RAIN], [SCREEN_CLOCK], [SCREEN_WEATHER], [TIMER_5], [TIMER_15].";
-
   JsonObject usr = msgs.add<JsonObject>();
   usr["role"] = "user";
   usr["content"] = userPrompt;
@@ -252,8 +267,8 @@ String askAI(String userPrompt) {
     reply = resDoc["choices"][0]["message"]["content"].as<String>();
     lastDebugMsg = "OK: " + reply;
   } else {
-    lastDebugMsg = "AI HTTP " + String(chatCode) + ": " + chatResp.substring(0, 200);
-    reply = "[SAD] Ошибка ИИ код " + String(chatCode);
+    lastDebugMsg = "Chat HTTP " + String(chatCode) + ": " + chatResp.substring(0, 200);
+    reply = "[SAD] Ошибка ответа ИИ код " + String(chatCode);
   }
   http.end();
   return reply;
@@ -385,7 +400,7 @@ void runVoiceInteraction() {
     return;
   }
 
-  String reply = askAI(text);
+  String reply = askGigaChat(text);
   handleAiResponse(reply);
 }
 
@@ -396,6 +411,7 @@ void handleWebRoot() {
                 "button{background:#2ea043;border:none;font-weight:bold;cursor:pointer}.box{background:#1e1e1e;padding:10px;border-radius:8px;font-size:13px;word-break:break-all}</style></head><body>"
                 "<h2>Настройки ИИ-Питомца</h2>"
                 "<form action='/save' method='POST'>"
+                "GigaChat Auth Key (длина: " + String(gigaKey.length()) + "):<input name='giga' value='" + gigaKey + "'>"
                 "HuggingFace Token (hf_...):<input name='hf' value='" + hfToken + "'>"
                 "Громкость динамика (1..21):<input type='number' min='1' max='21' name='vol' value='" + String(volumeLevel) + "'>"
                 "Широта города (Lat):<input name='lat' value='" + cityLat + "'>"
@@ -412,6 +428,7 @@ void handleWebRoot() {
 }
 
 void handleWebSave() {
+  if (server.hasArg("giga")) { gigaKey = server.arg("giga"); gigaKey.trim(); prefs.putString("giga", gigaKey); }
   if (server.hasArg("hf"))   { hfToken = server.arg("hf"); hfToken.trim(); prefs.putString("hf", hfToken); }
   if (server.hasArg("vol"))  { volumeLevel = constrain(server.arg("vol").toInt(), 1, 21); prefs.putInt("vol", volumeLevel); audio.setVolume(volumeLevel); }
   if (server.hasArg("lat"))  { cityLat = server.arg("lat"); prefs.putString("lat", cityLat); }
@@ -437,7 +454,7 @@ void handleWebChat() {
   server.send(200, "text/html", "<meta charset='utf-8'><h3>Отправлено! Обнови страницу <a href='/'>Назад</a> через 3 сек, чтобы увидеть ответ.</h3>");
   if (q.length() > 0) {
     if (radioPlaying) audio.stopSong();
-    String reply = askAI(q);
+    String reply = askGigaChat(q);
     handleAiResponse(reply);
   }
 }
@@ -600,6 +617,7 @@ void setup() {
   }
 
   prefs.begin("ai-pet", false);
+  gigaKey = prefs.getString("giga", "");
   hfToken = prefs.getString("hf", "");
   cityLat = prefs.getString("lat", "47.23");
   cityLon = prefs.getString("lon", "38.90");
