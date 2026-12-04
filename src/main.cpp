@@ -74,10 +74,6 @@ bool alarmTriggeredToday = false;
 int maxRecSec = 4;
 int16_t maxMicPeak = 0;
 
-bool isTouched() {
-  return digitalRead(TOUCH_PIN) == HIGH;
-}
-
 void setLed(uint8_t r, uint8_t g, uint8_t b) {
   led.setPixelColor(0, led.Color(r, g, b));
   led.show();
@@ -165,7 +161,7 @@ void writeWavHeader(uint8_t* buf, uint32_t dataBytes) {
   memcpy(buf + 40, &dataBytes, 4);
 }
 
-size_t recordAudio(uint8_t* buf, uint32_t maxBytes, bool waitButtonRelease) {
+size_t recordAudio(uint8_t* buf, uint32_t maxBytes) {
   if (!buf || !rx_handle) return 0;
   int32_t rawBuf[128];
   size_t bytesRead = 0;
@@ -174,8 +170,7 @@ size_t recordAudio(uint8_t* buf, uint32_t maxBytes, bool waitButtonRelease) {
   maxMicPeak = 0;
 
   while (pcmOffset + 512 < maxBytes) {
-    if (waitButtonRelease && !isTouched() && (millis() - startRec > 700)) break;
-    if (!waitButtonRelease && (millis() - startRec > 4000)) break;
+    if (millis() - startRec > 3800) break;
     i2s_channel_read(rx_handle, rawBuf, sizeof(rawBuf), &bytesRead, 100);
     int samples = bytesRead / 4;
     for (int i = 0; i < samples; i++) {
@@ -217,37 +212,43 @@ String speechToText(uint8_t* data, size_t len, int &httpCodeOut) {
   return result;
 }
 
+String urlEncode(String str) {
+  String encoded = "";
+  char buf[4];
+  for (unsigned int i = 0; i < str.length(); i++) {
+    uint8_t c = (uint8_t)str[i];
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+      encoded += (char)c;
+    } else if (c == ' ') {
+      encoded += "%20";
+    } else {
+      sprintf(buf, "%%%02X", c);
+      encoded += buf;
+    }
+  }
+  return encoded;
+}
+
 String askAI(String userPrompt) {
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
   http.setTimeout(20000);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
 
-  http.begin(client, "https://pollinations.ai");
-  http.addHeader("Content-Type", "application/json");
+  String sysPrompt = "Ты милый настольный робот-питомец. Отвечай кратко (1-2 предложения) по-русски без смайликов. "
+                     "В конце ответа добавь тег эмоции: [HAPPY], [SURPRISED], [SAD] или [THINK]. "
+                     "Если просят действие, добавь тег: [RADIO_ON], [RADIO_OFF], [RADIO_NEXT], [VOL_UP], [VOL_DOWN], [RAIN], [SCREEN_CLOCK], [SCREEN_WEATHER], [TIMER_5], [TIMER_15]. "
+                     "Вопрос пользователя: " + userPrompt;
+
+  String url = "https://pollinations.ai" + urlEncode(sysPrompt);
+  http.begin(client, url);
   http.addHeader("User-Agent", "Mozilla/5.0");
 
-  JsonDocument reqDoc;
-  reqDoc["model"] = "openai";
-  JsonArray msgs = reqDoc["messages"].to<JsonArray>();
-
-  JsonObject sys = msgs.add<JsonObject>();
-  sys["role"] = "system";
-  sys["content"] = "Ты живой милый настольный робот-питомец. Отвечай кратко (1-2 предложения) по-русски без смайликов. "
-                   "В конце ответа добавь тег твоей эмоции: [HAPPY], [SURPRISED], [SAD] или [THINK]. "
-                   "Если пользователь просит действие, также добавь тег: "
-                   "[RADIO_ON], [RADIO_OFF], [RADIO_NEXT], [VOL_UP], [VOL_DOWN], [RAIN], [SCREEN_CLOCK], [SCREEN_WEATHER], [TIMER_5], [TIMER_15].";
-
-  JsonObject usr = msgs.add<JsonObject>();
-  usr["role"] = "user";
-  usr["content"] = userPrompt;
-
-  String body;
-  serializeJson(reqDoc, body);
   String reply = "[SAD] Не удалось получить ответ.";
-  int chatCode = http.POST(body);
+  int chatCode = http.GET();
   String chatResp = http.getString();
-  if (chatCode == 200) {
+  if (chatCode == 200 && chatResp.length() > 0) {
     reply = chatResp;
     reply.trim();
     lastDebugMsg = "OK: " + reply;
@@ -352,7 +353,7 @@ void runVoiceInteraction() {
   setLed(0, 0, 60);
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-  u8g2.drawUTF8(22, 35, "Слушаю вас...");
+  u8g2.drawUTF8(14, 35, "Говорите (4 сек)...");
   u8g2.sendBuffer();
 
   uint32_t maxBytes = 44 + SAMPLE_RATE * 2 * maxRecSec;
@@ -363,7 +364,7 @@ void runVoiceInteraction() {
     return;
   }
 
-  size_t len = recordAudio(wavBuf, maxBytes, true);
+  size_t len = recordAudio(wavBuf, maxBytes);
 
   if (maxMicPeak < 15) {
     free(wavBuf);
@@ -608,7 +609,7 @@ void drawWeather3Days() {
 void setup() {
   Serial.begin(115200);
   gpio_reset_pin((gpio_num_t)TOUCH_PIN);
-  pinMode(TOUCH_PIN, INPUT_PULLDOWN);
+  pinMode(TOUCH_PIN, INPUT);
   pinMode(BOOT_PIN, INPUT_PULLUP);
   led.begin();
   setLed(30, 20, 0);
@@ -675,32 +676,27 @@ void loop() {
     lastWeatherUpdate = millis();
   }
 
-  static bool lastTouch = false;
-  static unsigned long downTime = 0, lastRelease = 0;
-  static int tapCount = 0;
-  bool curTouch = isTouched();
+  // Реакция на любое переключение пина (работает и в режиме кнопки, и в режиме Toggle)
+  static int lastTouchState = -1;
+  static unsigned long lastEventTime = 0;
+  static int eventCount = 0;
 
-  if (curTouch && !lastTouch) {
-    downTime = millis();
-    lastActivity = millis();
-  }
-  if (!curTouch && lastTouch) {
-    unsigned long dur = millis() - downTime;
-    if (dur >= 650 && dur < 10000) {
-      tapCount = 0;
-      runVoiceInteraction();
-    } else if (dur < 650) {
-      tapCount++;
-      lastRelease = millis();
-    }
-  }
-  lastTouch = curTouch;
+  int curState = digitalRead(TOUCH_PIN);
+  if (lastTouchState == -1) lastTouchState = curState;
 
-  if (tapCount > 0 && (millis() - lastRelease > 320)) {
+  if (curState != lastTouchState && (millis() - lastEventTime > 180)) {
+    lastTouchState = curState;
+    lastEventTime = millis();
     lastActivity = millis();
-    if (tapCount == 1) {
+    eventCount++;
+  }
+
+  if (eventCount > 0 && (millis() - lastEventTime > 450)) {
+    if (eventCount == 1) {
       currentScreen = (currentScreen + 1) % 4;
-    } else if (tapCount == 2) {
+    } else if (eventCount == 2) {
+      runVoiceInteraction();
+    } else if (eventCount >= 3) {
       radioPlaying = !radioPlaying;
       if (radioPlaying) {
         audio.setVolume(volumeLevel);
@@ -711,13 +707,8 @@ void loop() {
         audio.stopSong();
         showBanner("Радио пауза");
       }
-    } else if (tapCount >= 3) {
-      currentScreen = 0;
-      setEmotion(1, 3000);
-      setLed(0, 50, 10);
-      showBanner("Мур-мур!", 2000);
     }
-    tapCount = 0;
+    eventCount = 0;
   }
 
   if (timerEndMillis > 0 && millis() >= timerEndMillis) {
@@ -760,7 +751,7 @@ void loop() {
       case 2: drawWeatherToday(); break;
       case 3: drawWeather3Days(); break;
     }
-    if (curTouch) {
+    if (curState == HIGH) {
       u8g2.drawDisc(123, 4, 3);
     }
     if (millis() < bannerUntil) {
