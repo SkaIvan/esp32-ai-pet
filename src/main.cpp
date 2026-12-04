@@ -10,9 +10,7 @@
 #include <Wire.h>
 #include <time.h>
 #include <driver/gpio.h>
-#include <driver/i2s_std.h>
 #include <Adafruit_NeoPixel.h>
-#include "Audio.h"
 
 #define I2C_SDA 8
 #define I2C_SCL 9
@@ -20,612 +18,154 @@
 #define BOOT_PIN 0
 #define RGB_PIN 48
 
-#define I2S_SPK_BCLK 5
-#define I2S_SPK_LRC  6
-#define I2S_SPK_DOUT 7
-
-#define I2S_MIC_SCK 15
-#define I2S_MIC_WS  16
-#define I2S_MIC_SD  17
-
 U8G2_SSD1306_128X64_NONAME_F_SW_I2C u8g2(U8G2_R0, I2C_SCL, I2C_SDA, U8X8_PIN_NONE);
 Adafruit_NeoPixel led(1, RGB_PIN, NEO_GRB + NEO_KHZ800);
-Audio audio;
 Preferences prefs;
 WebServer server(80);
 WiFiManager wm;
-i2s_chan_handle_t rx_handle = NULL;
 
 String gigaKey = "";
-String hfToken = "";
 String cityName = "Taganrog";
-int volumeLevel = 19;
-String lastDebugMsg = "Пока нет запросов";
-
 const char* PROXY_URL = "https://yandexcloud.net";
 
-struct Station { const char* name; const char* url; };
-Station stations[] = {
-  {"Европа Плюс", "http://hostingradio.ru"},
-  {"Радио Рекорд", "http://hostingradio.ru"},
-  {"Релакс ФМ", "http://101.ru"},
-  {"Ретро ФМ", "http://streamr.ru"},
-  {"Звук дождя", "http://radiotunes.com"}
-};
-int totalStations = 5;
-int currentStation = 0;
-bool radioPlaying = false;
-
+String diagWeather = "Не проверялось";
+String diagAI = "Не проверялось";
 int currentScreen = 0;
-int emotion = 0;
-unsigned long emotionUntil = 0;
-unsigned long lastActivity = 0;
-String statusBanner = "";
-unsigned long bannerUntil = 0;
-
-String weatherNowTemp = "--°C";
-String weatherNowHum = "--%";
-String weatherNowDesc = "Обновление...";
-unsigned long lastWeatherUpdate = 0;
-bool weatherFirstDone = false;
-unsigned long timerEndMillis = 0;
-int alarmHour = -1, alarmMin = -1;
-bool alarmTriggeredToday = false;
-
-#define SAMPLE_RATE 16000
-int maxRecSec = 4;
-int16_t maxMicPeak = 0;
-
-bool isTouched() {
-  return digitalRead(TOUCH_PIN) == HIGH;
-}
 
 void setLed(uint8_t r, uint8_t g, uint8_t b) {
   led.setPixelColor(0, led.Color(r, g, b));
   led.show();
 }
 
-void setEmotion(int em, int ms = 4000) {
-  emotion = em;
-  emotionUntil = millis() + ms;
+void drawDiagScreen() {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+  u8g2.setCursor(0, 12);
+  u8g2.print("IP: " + WiFi.localIP().toString());
+  u8g2.setCursor(0, 26);
+  u8g2.print("RAM: " + String(ESP.getFreeHeap() / 1024) + " KB");
+  u8g2.setCursor(0, 42);
+  u8g2.print("Пог: " + diagWeather.substring(0, 18));
+  u8g2.setCursor(0, 58);
+  u8g2.print("ИИ: " + diagAI.substring(0, 19));
+  u8g2.sendBuffer();
 }
+void runNetworkTests() {
+  if (WiFi.status() != WL_CONNECTED) {
+    diagWeather = "Нет Wi-Fi";
+    diagAI = "Нет Wi-Fi";
+    return;
+  }
 
-void showBanner(String text, int ms = 2500) {
-  statusBanner = text;
-  bannerUntil = millis() + ms;
-}
-
-void updateWeather() {
-  if (WiFi.status() != WL_CONNECTED) return;
-  WiFiClientSecure wClient;
-  wClient.setInsecure();
-  HTTPClient http;
-  http.setTimeout(10000);
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  String url = "https://wttr.in" + cityName + "?format=%t|%h|%C&lang=ru";
-  if (http.begin(wClient, url)) {
-    http.addHeader("User-Agent", "curl/7.81.0");
-    int code = http.GET();
-    if (code == 200) {
-      String resp = http.getString();
-      resp.trim();
-      if (resp.indexOf("DOCTYPE") < 0 && resp.indexOf("<html") < 0) {
-        int p1 = resp.indexOf('|');
-        int p2 = resp.indexOf('|', p1 + 1);
-        if (p1 > 0 && p2 > p1) {
-          weatherNowTemp = resp.substring(0, p1);
-          weatherNowTemp.replace("+", "");
-          weatherNowHum = resp.substring(p1 + 1, p2);
-          weatherNowDesc = resp.substring(p2 + 1);
+  // 1. Тест погоды (HTTPS wttr.in)
+  {
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    http.setTimeout(10000);
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    String url = "https://wttr.in" + cityName + "?format=%t+%C&lang=ru";
+    if (http.begin(client, url)) {
+      http.addHeader("User-Agent", "curl/7.81.0");
+      int code = http.GET();
+      if (code == 200) {
+        String resp = http.getString();
+        resp.trim();
+        if (resp.indexOf("DOCTYPE") >= 0 || resp.indexOf("<html") >= 0) {
+          diagWeather = "Блок провайдера 10016";
+        } else {
+          diagWeather = resp;
         }
+      } else {
+        diagWeather = "Код " + String(code) + " " + http.errorToString(code);
       }
-    }
-    http.end();
-  }
-}
-void initMic() {
-  i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_1, I2S_ROLE_MASTER);
-  i2s_new_channel(&chan_cfg, NULL, &rx_handle);
-  i2s_std_config_t std_cfg = {
-    .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(SAMPLE_RATE),
-    .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO),
-    .gpio_cfg = {
-      .mclk = I2S_GPIO_UNUSED,
-      .bclk = (gpio_num_t)I2S_MIC_SCK,
-      .ws = (gpio_num_t)I2S_MIC_WS,
-      .dout = I2S_GPIO_UNUSED,
-      .din = (gpio_num_t)I2S_MIC_SD,
-      .invert_flags = { .mclk_inv = false, .bclk_inv = false, .ws_inv = false }
-    }
-  };
-  std_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT;
-  i2s_channel_init_std_mode(rx_handle, &std_cfg);
-  i2s_channel_enable(rx_handle);
-}
-
-void writeWavHeader(uint8_t* buf, uint32_t dataBytes) {
-  uint32_t fileSize = dataBytes + 36;
-  uint32_t byteRate = SAMPLE_RATE * 2;
-  memcpy(buf, "RIFF", 4);
-  memcpy(buf + 4, &fileSize, 4);
-  memcpy(buf + 8, "WAVEfmt ", 8);
-  uint32_t fmtLen = 16; uint16_t audioFmt = 1, numCh = 1, blockAlign = 2, bits = 16;
-  uint32_t sRate = SAMPLE_RATE;
-  memcpy(buf + 16, &fmtLen, 4);
-  memcpy(buf + 20, &audioFmt, 2);
-  memcpy(buf + 22, &numCh, 2);
-  memcpy(buf + 24, &sRate, 4);
-  memcpy(buf + 28, &byteRate, 4);
-  memcpy(buf + 32, &blockAlign, 2);
-  memcpy(buf + 34, &bits, 2);
-  memcpy(buf + 36, "data", 4);
-  memcpy(buf + 40, &dataBytes, 4);
-}
-
-size_t recordAudio(uint8_t* buf, uint32_t maxBytes, bool waitButtonRelease) {
-  if (!buf || !rx_handle) return 0;
-  int32_t rawBuf[128];
-  size_t bytesRead = 0;
-  uint32_t pcmOffset = 44;
-  unsigned long startRec = millis();
-  maxMicPeak = 0;
-
-  while (pcmOffset + 512 < maxBytes) {
-    if (waitButtonRelease && !isTouched() && (millis() - startRec > 700)) break;
-    if (!waitButtonRelease && (millis() - startRec > 3800)) break;
-    i2s_channel_read(rx_handle, rawBuf, sizeof(rawBuf), &bytesRead, 100);
-    int samples = bytesRead / 4;
-    for (int i = 0; i < samples; i++) {
-      int16_t sample16 = (int16_t)(rawBuf[i] >> 13);
-      int16_t absVal = abs(sample16);
-      if (absVal > maxMicPeak) maxMicPeak = absVal;
-      buf[pcmOffset++] = sample16 & 0xFF;
-      buf[pcmOffset++] = (sample16 >> 8) & 0xFF;
-    }
-  }
-  writeWavHeader(buf, pcmOffset - 44);
-  return pcmOffset;
-}
-
-String speechToText(uint8_t* data, size_t len, int &httpCodeOut) {
-  httpCodeOut = 0;
-  if (hfToken.length() < 5 || len == 0) {
-    httpCodeOut = -1;
-    return "";
-  }
-  WiFiClientSecure client;
-  client.setInsecure();
-  HTTPClient http;
-  http.setTimeout(20000);
-  http.begin(client, "https://huggingface.co");
-  http.addHeader("Authorization", "Bearer " + hfToken);
-  http.addHeader("Content-Type", "audio/wav");
-  http.addHeader("User-Agent", "Mozilla/5.0");
-
-  httpCodeOut = http.POST(data, len);
-  String result = "";
-  if (httpCodeOut == 200) {
-    JsonDocument doc;
-    deserializeJson(doc, http.getString());
-    result = doc["text"].as<String>();
-    result.trim();
-  }
-  http.end();
-  return result;
-}
-
-String askAI(String userPrompt) {
-  if (gigaKey.length() < 10) return "[SAD] Не задан ключ ГигаЧат в настройках.";
-  WiFiClientSecure client;
-  client.setInsecure();
-  HTTPClient http;
-  http.setTimeout(15000);
-  http.setReuse(false);
-
-  http.begin(client, String(PROXY_URL) + "?action=oauth");
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("Authorization", "Basic " + gigaKey);
-
-  String accessToken = "";
-  int authCode = http.POST("{}");
-  String authResp = http.getString();
-  if (authCode == 200) {
-    JsonDocument doc;
-    deserializeJson(doc, authResp);
-    accessToken = doc["access_token"].as<String>();
-  } else {
-    lastDebugMsg = "OAuth " + String(authCode) + " (" + http.errorToString(authCode) + "): " + authResp.substring(0, 150);
-  }
-  http.end();
-  if (accessToken == "" || accessToken == "null") return "[SAD] Ошибка ГигаЧат код " + String(authCode);
-
-  WiFiClientSecure chatClient;
-  chatClient.setInsecure();
-  HTTPClient chatHttp;
-  chatHttp.setTimeout(15000);
-  chatHttp.setReuse(false);
-  chatHttp.begin(chatClient, String(PROXY_URL) + "?action=chat");
-  chatHttp.addHeader("Content-Type", "application/json");
-  chatHttp.addHeader("Authorization", "Bearer " + accessToken);
-
-  JsonDocument reqDoc;
-  reqDoc["model"] = "GigaChat";
-  JsonArray msgs = reqDoc["messages"].to<JsonArray>();
-  JsonObject sys = msgs.add<JsonObject>();
-  sys["role"] = "system";
-  sys["content"] = "Ты живой милый настольный робот-питомец. Отвечай кратко (1-2 предложения) по-русски без смайликов. "
-                   "В конце ответа добавь тег твоей эмоции: [HAPPY], [SURPRISED], [SAD] или [THINK]. "
-                   "Если пользователь просит действие, также добавь тег: "
-                   "[RADIO_ON], [RADIO_OFF], [RADIO_NEXT], [VOL_UP], [VOL_DOWN], [RAIN], [SCREEN_CLOCK], [SCREEN_WEATHER], [TIMER_5], [TIMER_15].";
-  JsonObject usr = msgs.add<JsonObject>();
-  usr["role"] = "user";
-  usr["content"] = userPrompt;
-
-  String body;
-  serializeJson(reqDoc, body);
-  String reply = "[SAD] Не удалось получить ответ.";
-  int chatCode = chatHttp.POST(body);
-  String chatResp = chatHttp.getString();
-  if (chatCode == 200) {
-    JsonDocument resDoc;
-    deserializeJson(resDoc, chatResp);
-    reply = resDoc["choices"][0]["message"]["content"].as<String>();
-    lastDebugMsg = "OK: " + reply;
-  } else {
-    lastDebugMsg = "Chat " + String(chatCode) + " (" + chatHttp.errorToString(chatCode) + "): " + chatResp.substring(0, 150);
-    reply = "[SAD] Ошибка ответа ИИ код " + String(chatCode);
-  }
-  chatHttp.end();
-  return reply;
-}
-void handleAiResponse(String rawReply) {
-  bool resumeRadioAfter = false;
-  int replyEmotion = 1;
-
-  if (rawReply.indexOf("[HAPPY]") >= 0) { rawReply.replace("[HAPPY]", ""); replyEmotion = 1; }
-  if (rawReply.indexOf("[THINK]") >= 0) { rawReply.replace("[THINK]", ""); replyEmotion = 3; }
-  if (rawReply.indexOf("[SURPRISED]") >= 0) { rawReply.replace("[SURPRISED]", ""); replyEmotion = 4; }
-  if (rawReply.indexOf("[SAD]") >= 0) { rawReply.replace("[SAD]", ""); replyEmotion = 5; }
-
-  if (rawReply.indexOf("[RADIO_ON]") >= 0) {
-    rawReply.replace("[RADIO_ON]", "");
-    radioPlaying = true;
-    resumeRadioAfter = true;
-  }
-  if (rawReply.indexOf("[RADIO_OFF]") >= 0) {
-    rawReply.replace("[RADIO_OFF]", "");
-    radioPlaying = false;
-    audio.stopSong();
-  }
-  if (rawReply.indexOf("[RADIO_NEXT]") >= 0) {
-    rawReply.replace("[RADIO_NEXT]", "");
-    currentStation = (currentStation + 1) % totalStations;
-    radioPlaying = true;
-    resumeRadioAfter = true;
-  }
-  if (rawReply.indexOf("[RAIN]") >= 0) {
-    rawReply.replace("[RAIN]", "");
-    currentStation = 4;
-    radioPlaying = true;
-    resumeRadioAfter = true;
-  }
-  if (rawReply.indexOf("[VOL_UP]") >= 0) {
-    rawReply.replace("[VOL_UP]", "");
-    volumeLevel = min(21, volumeLevel + 2);
-    audio.setVolume(volumeLevel);
-    prefs.putInt("vol", volumeLevel);
-  }
-  if (rawReply.indexOf("[VOL_DOWN]") >= 0) {
-    rawReply.replace("[VOL_DOWN]", "");
-    volumeLevel = max(4, volumeLevel - 3);
-    audio.setVolume(volumeLevel);
-    prefs.putInt("vol", volumeLevel);
-  }
-  if (rawReply.indexOf("[SCREEN_CLOCK]") >= 0) {
-    rawReply.replace("[SCREEN_CLOCK]", "");
-    currentScreen = 1;
-  }
-  if (rawReply.indexOf("[SCREEN_WEATHER]") >= 0) {
-    rawReply.replace("[SCREEN_WEATHER]", "");
-    currentScreen = 2;
-  }
-  if (rawReply.indexOf("[TIMER_5]") >= 0) {
-    rawReply.replace("[TIMER_5]", "");
-    timerEndMillis = millis() + 5 * 60000UL;
-  }
-  if (rawReply.indexOf("[TIMER_15]") >= 0) {
-    rawReply.replace("[TIMER_15]", "");
-    timerEndMillis = millis() + 15 * 60000UL;
-  }
-
-  rawReply.trim();
-  setEmotion(replyEmotion, 5000);
-  if (replyEmotion == 5) setLed(50, 0, 0);
-  else if (replyEmotion == 4) setLed(40, 30, 0);
-  else setLed(0, 40, 0);
-
-  showBanner(rawReply, 4000);
-
-  if (rawReply.length() > 0) {
-    audio.setVolume(volumeLevel);
-    audio.connecttospeech(rawReply.c_str(), "ru");
-    while (audio.isRunning()) {
-      audio.loop();
-      delay(1);
+      http.end();
+    } else {
+      diagWeather = "Ошибка begin()";
     }
   }
 
-  if (resumeRadioAfter || radioPlaying) {
-    audio.connecttohost(stations[currentStation].url);
-    showBanner(stations[currentStation].name);
-  }
-  setLed(0, 0, 15);
-}
-
-void runVoiceInteraction() {
-  lastActivity = millis();
-  bool wasRadio = radioPlaying;
-  if (wasRadio) audio.stopSong();
-
-  currentScreen = 0;
-  emotion = 2;
-  setLed(0, 0, 60);
-  u8g2.clearBuffer();
-  u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-  u8g2.drawUTF8(22, 35, "Слушаю вас...");
-  u8g2.sendBuffer();
-
-  uint32_t maxBytes = 44 + SAMPLE_RATE * 2 * maxRecSec;
-  uint8_t* wavBuf = (uint8_t*)malloc(maxBytes);
-  if (!wavBuf) {
-    showBanner("Мало памяти RAM", 2500);
-    setLed(0, 0, 15);
+  // 2. Тест прокси Яндекс Облака и GigaChat
+  if (gigaKey.length() < 10) {
+    diagAI = "Нет ключа GigaChat";
     return;
   }
 
-  size_t len = recordAudio(wavBuf, maxBytes, true);
-
-  if (maxMicPeak < 15) {
-    free(wavBuf);
-    setEmotion(5, 3000);
-    showBanner("Микрофон: тишина", 3000);
-    if (wasRadio) audio.connecttohost(stations[currentStation].url);
-    setLed(0, 0, 15);
-    return;
+  {
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    http.setTimeout(12000);
+    if (http.begin(client, String(PROXY_URL) + "?action=oauth")) {
+      http.addHeader("Content-Type", "application/json");
+      http.addHeader("Authorization", "Basic " + gigaKey);
+      int code = http.POST("{}");
+      String resp = http.getString();
+      if (code == 200) {
+        JsonDocument doc;
+        deserializeJson(doc, resp);
+        String token = doc["access_token"].as<String>();
+        if (token.length() > 20 && token != "null") {
+          diagAI = "OK! Токен получен";
+        } else {
+          diagAI = "200, но пусто: " + resp.substring(0, 40);
+        }
+      } else {
+        char errBuf[80] = {0};
+        client.lastError(errBuf, sizeof(errBuf));
+        diagAI = "Код " + String(code) + " (" + http.errorToString(code) + ") " + String(errBuf);
+      }
+      http.end();
+    } else {
+      diagAI = "Ошибка begin()";
+    }
   }
-
-  emotion = 3;
-  setLed(40, 0, 50);
-  u8g2.clearBuffer();
-  u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-  u8g2.drawUTF8(32, 35, "Думаю...");
-  u8g2.sendBuffer();
-
-  int whisperCode = 0;
-  String text = speechToText(wavBuf, len, whisperCode);
-  free(wavBuf);
-
-  if (text.length() < 2) {
-    setEmotion(5, 3000);
-    if (whisperCode == -1) showBanner("Нет HF токена!", 3000);
-    else if (whisperCode != 200) showBanner("Whisper код: " + String(whisperCode), 3000);
-    else showBanner("Не расслышал", 2500);
-
-    if (wasRadio) audio.connecttohost(stations[currentStation].url);
-    setLed(0, 0, 15);
-    return;
-  }
-
-  String reply = askAI(text);
-  handleAiResponse(reply);
 }
-
-void handleWebRoot() {
+void handleRoot() {
   String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
-                "<title>ESP32 ИИ-Питомец</title><style>body{font-family:sans-serif;background:#121212;color:#eee;padding:15px}"
+                "<title>Тест сети ESP32-S3</title><style>body{font-family:sans-serif;background:#121212;color:#eee;padding:15px}"
                 "input,button{width:100%;padding:10px;margin:6px 0;border-radius:8px;border:1px solid #444;background:#222;color:#fff;box-sizing:border-box}"
-                "button{background:#2ea043;border:none;font-weight:bold;cursor:pointer}.box{background:#1e1e1e;padding:10px;border-radius:8px;font-size:13px;word-break:break-all}"
-                ".row{display:flex;gap:6px}.row button{flex:1;background:#30363d}</style></head><body>"
-                "<h2>Управление ИИ-Питомцем</h2>"
-                "<div class='row'>"
-                "<button onclick=\"location.href='/scr?s=0'\">Глазки</button>"
-                "<button onclick=\"location.href='/scr?s=1'\">Часы</button>"
-                "<button onclick=\"location.href='/scr?s=2'\">Погода</button>"
-                "<button onclick=\"location.href='/scr?s=3'\">Радио</button>"
-                "</div><hr>"
-                "<form action='/save' method='POST'>"
+                "button{background:#2ea043;border:none;font-weight:bold;cursor:pointer}.box{background:#1e1e1e;padding:10px;border-radius:8px;font-size:13px;word-break:break-all;margin:8px 0}</style></head><body>"
+                "<h2>Диагностика платы ESP32-S3</h2>"
+                "<div class='box'><b>Свободная RAM:</b> " + String(ESP.getFreeHeap()) + " байт<br>"
+                "<b>Wi-Fi IP:</b> " + WiFi.localIP().toString() + " (RSSI: " + String(WiFi.RSSI()) + " dBm)<br>"
+                "<b>DNS:</b> " + WiFi.dnsIP().toString() + "</div>"
+                "<div class='box'><b>Результат Погоды:</b><br>" + diagWeather + "</div>"
+                "<div class='box'><b>Результат ИИ (Яндекс/GigaChat):</b><br>" + diagAI + "</div>"
+                "<form action='/retest' method='POST'><button type='submit' style='background:#1f6feb'>Повторить тест сейчас</button></form>"
+                "<hr><form action='/save' method='POST'>"
                 "GigaChat Auth Key (длина: " + String(gigaKey.length()) + "):<input name='giga' value='" + gigaKey + "'>"
-                "HuggingFace Token (hf_...):<input name='hf' value='" + hfToken + "'>"
-                "Громкость динамика (1..21):<input type='number' min='1' max='21' name='vol' value='" + String(volumeLevel) + "'>"
-                "Город (англ., например Taganrog):<input name='city' value='" + cityName + "'>"
-                "Будильник (ЧЧ:ММ, пусто=выкл):<input name='alarm' placeholder='07:30'>"
-                "<button type='submit'>Сохранить</button></form>"
-                "<hr><h3>Быстрый чат / Команда текстом</h3>"
-                "<form action='/chat' method='POST'><input name='q' placeholder='Спроси что-нибудь или скажи: Включи радио'>"
-                "<button type='submit' style='background:#1f6feb'>Отправить</button></form>"
-                "<p><b>Последний ответ сервера:</b></p><div class='box'>" + lastDebugMsg + "</div>"
+                "Город (англ.):<input name='city' value='" + cityName + "'>"
+                "<button type='submit'>Сохранить и проверить</button></form>"
                 "<hr><form action='/resetwifi' method='POST'><button type='submit' style='background:#da3633'>Сменить сеть Wi-Fi</button></form>"
                 "</body></html>";
   server.send(200, "text/html", html);
 }
 
-void handleWebScr() {
-  if (server.hasArg("s")) {
-    currentScreen = constrain(server.arg("s").toInt(), 0, 3);
-    lastActivity = millis();
-  }
+void handleRetest() {
+  setLed(40, 0, 50);
+  runNetworkTests();
+  drawDiagScreen();
+  setLed(0, 30, 0);
   server.sendHeader("Location", "/");
   server.send(302, "text/plain", "");
 }
 
-void handleWebSave() {
+void handleSave() {
   if (server.hasArg("giga")) { gigaKey = server.arg("giga"); gigaKey.trim(); prefs.putString("giga", gigaKey); }
-  if (server.hasArg("hf"))   { hfToken = server.arg("hf"); hfToken.trim(); prefs.putString("hf", hfToken); }
-  if (server.hasArg("vol"))  { volumeLevel = constrain(server.arg("vol").toInt(), 1, 21); prefs.putInt("vol", volumeLevel); audio.setVolume(volumeLevel); }
   if (server.hasArg("city")) { cityName = server.arg("city"); cityName.trim(); prefs.putString("city", cityName); }
-  if (server.hasArg("alarm")) {
-    String al = server.arg("alarm");
-    int colon = al.indexOf(':');
-    if (colon > 0) {
-      alarmHour = al.substring(0, colon).toInt();
-      alarmMin = al.substring(colon + 1).toInt();
-      alarmTriggeredToday = false;
-    } else {
-      alarmHour = -1;
-    }
-  }
-  updateWeather();
-  server.send(200, "text/html", "<meta charset='utf-8'><h3>Сохранено! <a href='/'>Назад</a></h3>");
-}
-
-void handleWebChat() {
-  lastActivity = millis();
-  String q = server.arg("q");
-  server.send(200, "text/html", "<meta charset='utf-8'><h3>Отправлено! Обнови страницу <a href='/'>Назад</a> через 3 сек, чтобы увидеть ответ.</h3>");
-  if (q.length() > 0) {
-    if (radioPlaying) audio.stopSong();
-    String reply = askAI(q);
-    handleAiResponse(reply);
-  }
+  runNetworkTests();
+  drawDiagScreen();
+  server.sendHeader("Location", "/");
+  server.send(302, "text/plain", "");
 }
 
 void handleResetWifi() {
-  server.send(200, "text/html", "<meta charset='utf-8'><h3>Настройки Wi-Fi сброшены! Подключитесь к сети ESP32-Pet-Setup на телефоне.</h3>");
+  server.send(200, "text/html", "<meta charset='utf-8'><h3>Wi-Fi сброшен! Подключитесь к ESP32-Pet-Setup.</h3>");
   delay(800);
   wm.resetSettings();
   ESP.restart();
 }
-void drawEyes() {
-  static float eyeX = 0, eyeY = 0;
-  static int targetX = 0, targetY = 0;
-  static bool blinking = false;
-  static unsigned long lastBlink = 0, lastMove = 0;
-  unsigned long now = millis();
-
-  if (emotion != 0 && emotion != 6 && now > emotionUntil) {
-    emotion = 0;
-  }
-
-  int activeEm = emotion;
-  if (activeEm == 0 && (now - lastActivity > 300000)) {
-    activeEm = 6;
-  }
-
-  if (activeEm == 3) {
-    targetX = 11; targetY = -7;
-  } else if (activeEm == 6) {
-    targetX = 0; targetY = 5;
-  } else if (now - lastMove > 2400) {
-    targetX = random(-11, 12);
-    targetY = random(-6, 7);
-    lastMove = now;
-  }
-
-  eyeX += (targetX - eyeX) * 0.22;
-  eyeY += (targetY - eyeY) * 0.22;
-
-  if (!blinking && now - lastBlink > 3800 && activeEm != 1 && activeEm != 6) {
-    blinking = true;
-    lastBlink = now;
-  }
-  if (blinking && now - lastBlink > 130) {
-    blinking = false;
-  }
-
-  int lx = 36 + (int)eyeX;
-  int rx = 92 + (int)eyeX;
-  int cy = 32 + (int)eyeY;
-  int ew = 36;
-  int eh = blinking ? 4 : 44;
-
-  if (activeEm == 4 && !blinking) { ew = 40; eh = 48; }
-  if (activeEm == 6) { eh = 16; }
-
-  u8g2.drawRBox(lx - ew/2, cy - eh/2, ew, eh, blinking ? 1 : 11);
-  u8g2.drawRBox(rx - ew/2, cy - eh/2, ew, eh, blinking ? 1 : 11);
-
-  if (!blinking) {
-    if (activeEm == 0 || activeEm == 4 || activeEm == 2) {
-      int rGlare = (activeEm == 4) ? 3 : 5;
-      u8g2.setDrawColor(0);
-      u8g2.drawDisc(lx - 7 + (int)(eyeX * 0.3), cy - 8 + (int)(eyeY * 0.3), rGlare);
-      u8g2.drawDisc(rx - 7 + (int)(eyeX * 0.3), cy - 8 + (int)(eyeY * 0.3), rGlare);
-      u8g2.setDrawColor(1);
-    }
-
-    if (activeEm == 1) {
-      u8g2.setDrawColor(0);
-      u8g2.drawDisc(lx, cy + 23, 21);
-      u8g2.drawDisc(rx, cy + 23, 21);
-      u8g2.setDrawColor(1);
-    } else if (activeEm == 2) {
-      u8g2.setDrawColor(0);
-      u8g2.drawBox(lx - 20, cy + 12, 40, 14);
-      u8g2.drawBox(rx - 20, cy + 12, 40, 14);
-      u8g2.setDrawColor(1);
-    } else if (activeEm == 3) {
-      u8g2.setDrawColor(0);
-      u8g2.drawBox(lx - 20, cy - 24, 40, 14);
-      u8g2.setDrawColor(1);
-    } else if (activeEm == 4) {
-      u8g2.drawLine(lx - 14, cy - 28, lx + 14, cy - 28);
-      u8g2.drawLine(rx - 14, cy - 28, rx + 14, cy - 28);
-    } else if (activeEm == 5) {
-      u8g2.setDrawColor(0);
-      u8g2.drawTriangle(lx - 20, cy - 24, lx + 6, cy - 24, lx - 20, cy - 6);
-      u8g2.drawTriangle(rx + 20, cy - 24, rx - 6, cy - 24, rx + 20, cy - 6);
-      u8g2.setDrawColor(1);
-    } else if (activeEm == 6) {
-      u8g2.setDrawColor(0);
-      u8g2.drawBox(lx - 20, cy - 14, 40, 8);
-      u8g2.drawBox(rx - 20, cy - 14, 40, 8);
-      u8g2.setDrawColor(1);
-    }
-  }
-}
-
-void drawClock() {
-  struct tm t;
-  if (!getLocalTime(&t)) {
-    u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-    u8g2.drawUTF8(15, 35, "Синхронизация...");
-    return;
-  }
-  char tStr[10], dStr[16];
-  strftime(tStr, sizeof(tStr), "%H:%M", &t);
-  strftime(dStr, sizeof(dStr), "%d.%m.%Y", &t);
-
-  u8g2.setFont(u8g2_font_logisoso32_tn);
-  u8g2.drawStr(14, 42, tStr);
-
-  u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-  u8g2.drawStr(34, 60, dStr);
-}
-
-void drawWeatherToday() {
-  u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-  u8g2.setCursor(0, 12);
-  u8g2.print("Погода (" + cityName + "):");
-
-  u8g2.setFont(u8g2_font_logisoso24_tf);
-  u8g2.setCursor(0, 44);
-  u8g2.print(weatherNowTemp);
-
-  u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-  u8g2.setCursor(0, 61);
-  u8g2.print(weatherNowDesc + " | " + weatherNowHum);
-}
-
-void drawRadioScreen() {
-  u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-  u8g2.setCursor(0, 16);
-  u8g2.print(radioPlaying ? "Радио: ИГРАЕТ" : "Радио: ПАУЗА");
-  u8g2.setCursor(0, 38);
-  u8g2.print(stations[currentStation].name);
-  u8g2.setCursor(0, 58);
-  u8g2.print("Скажи: Включи радио");
-}
-
 void setup() {
   Serial.begin(115200);
   gpio_reset_pin((gpio_num_t)TOUCH_PIN);
@@ -646,14 +186,11 @@ void setup() {
     u8g2.sendBuffer();
     wm.resetSettings();
     delay(1500);
-    setLed(30, 20, 0);
   }
 
   prefs.begin("ai-pet", false);
   gigaKey = prefs.getString("giga", "");
-  hfToken = prefs.getString("hf", "");
   cityName = prefs.getString("city", "Taganrog");
-  volumeLevel = prefs.getInt("vol", 19);
 
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_6x13_t_cyrillic);
@@ -667,111 +204,35 @@ void setup() {
   }
 
   WiFi.setSleep(false);
-  configTime(3 * 3600, 0, "pool.ntp.org", "time.nist.gov");
-  initMic();
 
-  audio.setPinout(I2S_SPK_BCLK, I2S_SPK_LRC, I2S_SPK_DOUT);
-  audio.setVolume(volumeLevel);
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+  u8g2.drawUTF8(15, 35, "Тест сети...");
+  u8g2.sendBuffer();
 
-  server.on("/", handleWebRoot);
-  server.on("/scr", handleWebScr);
-  server.on("/save", HTTP_POST, handleWebSave);
-  server.on("/chat", HTTP_POST, handleWebChat);
+  // Запускаем сетевые тесты ДО старта WebServer и без аудио-буферов!
+  runNetworkTests();
+  drawDiagScreen();
+
+  server.on("/", handleRoot);
+  server.on("/retest", HTTP_POST, handleRetest);
+  server.on("/save", HTTP_POST, handleSave);
   server.on("/resetwifi", HTTP_POST, handleResetWifi);
   server.begin();
 
-  lastActivity = millis();
-  setLed(0, 0, 15);
-  setEmotion(1, 4500);
-  showBanner("IP: " + WiFi.localIP().toString(), 4500);
+  setLed(0, 30, 0);
 }
 
 void loop() {
   server.handleClient();
-  if (radioPlaying) audio.loop();
-
-  if (!weatherFirstDone && millis() > 6000) {
-    weatherFirstDone = true;
-    updateWeather();
-    lastWeatherUpdate = millis();
-  }
 
   static bool lastTouch = false;
-  static unsigned long downTime = 0;
-  static bool voiceTriggeredThisHold = false;
-  bool curTouch = isTouched();
-
+  bool curTouch = (digitalRead(TOUCH_PIN) == HIGH);
   if (curTouch && !lastTouch) {
-    downTime = millis();
-    voiceTriggeredThisHold = false;
-    lastActivity = millis();
-  }
-
-  if (curTouch && !voiceTriggeredThisHold && (millis() - downTime >= 950)) {
-    voiceTriggeredThisHold = true;
-    runVoiceInteraction();
-  }
-
-  if (!curTouch && lastTouch && !voiceTriggeredThisHold) {
-    unsigned long dur = millis() - downTime;
-    if (dur >= 1 && dur < 900) {
-      lastActivity = millis();
-      currentScreen = (currentScreen + 1) % 4;
-    }
+    setLed(0, 0, 60);
+    runNetworkTests();
+    drawDiagScreen();
+    setLed(0, 30, 0);
   }
   lastTouch = curTouch;
-
-  if (timerEndMillis > 0 && millis() >= timerEndMillis) {
-    timerEndMillis = 0;
-    if (radioPlaying) audio.stopSong();
-    setLed(60, 0, 0);
-    setEmotion(4, 5000);
-    audio.setVolume(21);
-    audio.connecttospeech("Время вышло! Таймер сработал.", "ru");
-    while (audio.isRunning()) { audio.loop(); delay(1); }
-    audio.setVolume(volumeLevel);
-    if (radioPlaying) audio.connecttohost(stations[currentStation].url);
-    setLed(0, 0, 15);
-  }
-
-  struct tm t;
-  if (alarmHour >= 0 && getLocalTime(&t)) {
-    if (t.tm_hour == alarmHour && t.tm_min == alarmMin && !alarmTriggeredToday) {
-      alarmTriggeredToday = true;
-      radioPlaying = true;
-      audio.setVolume(20);
-      audio.connecttohost(stations[currentStation].url);
-      setEmotion(1, 5000);
-      showBanner("Будильник!", 5000);
-    }
-    if (t.tm_min != alarmMin) alarmTriggeredToday = false;
-  }
-
-  if (millis() - lastWeatherUpdate > 1800000) {
-    updateWeather();
-    lastWeatherUpdate = millis();
-  }
-
-  static unsigned long lastFrame = 0;
-  if (millis() - lastFrame > 33) {
-    u8g2.clearBuffer();
-    switch (currentScreen) {
-      case 0: drawEyes(); break;
-      case 1: drawClock(); break;
-      case 2: drawWeatherToday(); break;
-      case 3: drawRadioScreen(); break;
-    }
-    if (curTouch) {
-      u8g2.drawDisc(123, 4, 3);
-    }
-    if (millis() < bannerUntil) {
-      u8g2.setDrawColor(0);
-      u8g2.drawBox(0, 50, 128, 14);
-      u8g2.setDrawColor(1);
-      u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-      u8g2.drawUTF8(2, 62, statusBanner.c_str());
-    }
-    u8g2.sendBuffer();
-    lastFrame = millis();
-  }
 }
