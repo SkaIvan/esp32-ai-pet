@@ -42,6 +42,8 @@ String cityLon = "38.90";
 int volumeLevel = 19;
 String lastDebugMsg = "Пока нет запросов";
 
+const char* PROXY_URL = "https://yandexcloud.net";
+
 struct Station { const char* name; const char* url; };
 Station stations[] = {
   {"Европа Плюс", "http://hostingradio.ru"},
@@ -101,14 +103,11 @@ String getWeatherDesc(int code) {
 
 void updateWeather() {
   if (WiFi.status() != WL_CONNECTED) return;
-  WiFiClientSecure wClient;
-  wClient.setInsecure();
   HTTPClient http;
   http.setTimeout(8000);
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  String url = "https://open-meteo.com" + cityLat + "&longitude=" + cityLon +
+  String url = "http://open-meteo.com" + cityLat + "&longitude=" + cityLon +
                "&current=temperature_2m,relative_humidity_2m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=Europe%2FMoscow&forecast_days=3";
-  if (http.begin(wClient, url)) {
+  if (http.begin(url)) {
     int code = http.GET();
     if (code == 200) {
       JsonDocument doc;
@@ -195,11 +194,9 @@ String speechToText(uint8_t* data, size_t len, int &httpCodeOut) {
     httpCodeOut = -1;
     return "";
   }
-  WiFiClientSecure client;
-  client.setInsecure();
   HTTPClient http;
   http.setTimeout(20000);
-  http.begin(client, "https://huggingface.co");
+  http.begin("https://huggingface.co");
   http.addHeader("Authorization", "Bearer " + hfToken);
   http.addHeader("Content-Type", "audio/wav");
   http.addHeader("User-Agent", "Mozilla/5.0");
@@ -218,48 +215,30 @@ String speechToText(uint8_t* data, size_t len, int &httpCodeOut) {
 
 String askGigaChat(String userPrompt) {
   if (gigaKey.length() < 10) return "[SAD] Не задан ключ ГигаЧат в настройках.";
-  WiFiClientSecure client;
-  client.setInsecure();
   HTTPClient http;
   http.setTimeout(15000);
-  http.setReuse(false);
 
-  http.begin(client, "https://sberbank.ru");
-  http.addHeader("Content-Type", "application/x-www-form-urlencoded");
-  http.addHeader("Accept", "application/json");
-  http.addHeader("User-Agent", "Mozilla/5.0");
-
-  char rquid[37];
-  snprintf(rquid, sizeof(rquid), "%08x-%04x-4%03x-8%03x-%012llx",
-           (uint32_t)esp_random(), (uint16_t)esp_random(), (uint16_t)esp_random() & 0x0FFF,
-           (uint16_t)esp_random() & 0x0FFF, ((uint64_t)esp_random() << 32) | esp_random());
-  http.addHeader("RqUID", rquid);
+  http.begin(String(PROXY_URL) + "?action=oauth");
+  http.addHeader("Content-Type", "application/json");
   http.addHeader("Authorization", "Basic " + gigaKey);
 
   String accessToken = "";
-  int authCode = http.POST("scope=GIGACHAT_API_PERS");
+  int authCode = http.POST("{}");
   String authResp = http.getString();
   if (authCode == 200) {
     JsonDocument doc;
     deserializeJson(doc, authResp);
     accessToken = doc["access_token"].as<String>();
   } else {
-    char errBuf[100] = {0};
-    client.lastError(errBuf, sizeof(errBuf));
-    lastDebugMsg = "Auth " + String(authCode) + " (" + http.errorToString(authCode) + ") SSL: " + String(errBuf) + " | " + authResp.substring(0, 120);
+    lastDebugMsg = "OAuth " + String(authCode) + " (" + http.errorToString(authCode) + "): " + authResp.substring(0, 150);
   }
   http.end();
   if (accessToken == "" || accessToken == "null") return "[SAD] Ошибка ГигаЧат код " + String(authCode);
 
-  WiFiClientSecure chatClient;
-  chatClient.setInsecure();
   HTTPClient chatHttp;
   chatHttp.setTimeout(15000);
-  chatHttp.setReuse(false);
-  chatHttp.begin(chatClient, "https://sberbank.ru");
+  chatHttp.begin(String(PROXY_URL) + "?action=chat");
   chatHttp.addHeader("Content-Type", "application/json");
-  chatHttp.addHeader("Accept", "application/json");
-  chatHttp.addHeader("User-Agent", "Mozilla/5.0");
   chatHttp.addHeader("Authorization", "Bearer " + accessToken);
 
   JsonDocument reqDoc;
@@ -438,8 +417,15 @@ void handleWebRoot() {
   String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
                 "<title>ESP32 ИИ-Питомец</title><style>body{font-family:sans-serif;background:#121212;color:#eee;padding:15px}"
                 "input,button{width:100%;padding:10px;margin:6px 0;border-radius:8px;border:1px solid #444;background:#222;color:#fff;box-sizing:border-box}"
-                "button{background:#2ea043;border:none;font-weight:bold;cursor:pointer}.box{background:#1e1e1e;padding:10px;border-radius:8px;font-size:13px;word-break:break-all}</style></head><body>"
-                "<h2>Настройки ИИ-Питомца</h2>"
+                "button{background:#2ea043;border:none;font-weight:bold;cursor:pointer}.box{background:#1e1e1e;padding:10px;border-radius:8px;font-size:13px;word-break:break-all}"
+                ".row{display:flex;gap:6px}.row button{flex:1;background:#30363d}</style></head><body>"
+                "<h2>Управление ИИ-Питомцем</h2>"
+                "<div class='row'>"
+                "<button onclick=\"location.href='/scr?s=0'\">Глазки</button>"
+                "<button onclick=\"location.href='/scr?s=1'\">Часы</button>"
+                "<button onclick=\"location.href='/scr?s=2'\">Погода</button>"
+                "<button onclick=\"location.href='/scr?s=3'\">3 дня</button>"
+                "</div><hr>"
                 "<form action='/save' method='POST'>"
                 "GigaChat Auth Key (длина: " + String(gigaKey.length()) + "):<input name='giga' value='" + gigaKey + "'>"
                 "HuggingFace Token (hf_...):<input name='hf' value='" + hfToken + "'>"
@@ -455,6 +441,15 @@ void handleWebRoot() {
                 "<hr><form action='/resetwifi' method='POST'><button type='submit' style='background:#da3633'>Сменить сеть Wi-Fi</button></form>"
                 "</body></html>";
   server.send(200, "text/html", html);
+}
+
+void handleWebScr() {
+  if (server.hasArg("s")) {
+    currentScreen = constrain(server.arg("s").toInt(), 0, 3);
+    lastActivity = millis();
+  }
+  server.sendHeader("Location", "/");
+  server.send(302, "text/plain", "");
 }
 
 void handleWebSave() {
@@ -626,7 +621,7 @@ void drawWeather3Days() {
 
 void setup() {
   Serial.begin(115200);
-  pinMode(TOUCH_PIN, INPUT_PULLDOWN);
+  pinMode(TOUCH_PIN, INPUT);
   pinMode(BOOT_PIN, INPUT_PULLUP);
   led.begin();
   setLed(30, 20, 0);
@@ -672,6 +667,7 @@ void setup() {
   audio.setVolume(volumeLevel);
 
   server.on("/", handleWebRoot);
+  server.on("/scr", handleWebScr);
   server.on("/save", HTTP_POST, handleWebSave);
   server.on("/chat", HTTP_POST, handleWebChat);
   server.on("/resetwifi", HTTP_POST, handleResetWifi);
