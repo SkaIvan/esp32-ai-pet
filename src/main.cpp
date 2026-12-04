@@ -30,7 +30,6 @@ const char* PROXY_URL = "https://yandexcloud.net";
 
 String diagWeather = "Не проверялось";
 String diagAI = "Не проверялось";
-int currentScreen = 0;
 
 void setLed(uint8_t r, uint8_t g, uint8_t b) {
   led.setPixelColor(0, led.Color(r, g, b));
@@ -203,6 +202,8 @@ void setup() {
     ESP.restart();
   }
 
+  WiFi.mode(WIFI_STA);
+  WiFi.setTxPower(WIFI_POWER_15dBm);
   WiFi.setSleep(false);
 
   u8g2.clearBuffer();
@@ -210,7 +211,6 @@ void setup() {
   u8g2.drawUTF8(15, 35, "Тест сети...");
   u8g2.sendBuffer();
 
-  // Запускаем сетевые тесты ДО старта WebServer и без аудио-буферов!
   runNetworkTests();
   drawDiagScreen();
 
