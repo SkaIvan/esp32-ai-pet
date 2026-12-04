@@ -9,6 +9,7 @@
 #include <U8g2lib.h>
 #include <Wire.h>
 #include <time.h>
+#include <driver/gpio.h>
 #include <driver/i2s_std.h>
 #include <Adafruit_NeoPixel.h>
 #include "Audio.h"
@@ -35,14 +36,12 @@ WebServer server(80);
 WiFiManager wm;
 i2s_chan_handle_t rx_handle = NULL;
 
-String gigaKey = "";
 String hfToken = "";
 String cityLat = "47.23";
 String cityLon = "38.90";
 int volumeLevel = 19;
 String lastDebugMsg = "Пока нет запросов";
-
-const char* PROXY_URL = "https://yandexcloud.net";
+bool touchActiveLevel = HIGH;
 
 struct Station { const char* name; const char* url; };
 Station stations[] = {
@@ -75,6 +74,10 @@ bool alarmTriggeredToday = false;
 #define SAMPLE_RATE 16000
 int maxRecSec = 4;
 int16_t maxMicPeak = 0;
+
+bool isTouched() {
+  return digitalRead(TOUCH_PIN) == touchActiveLevel;
+}
 
 void setLed(uint8_t r, uint8_t g, uint8_t b) {
   led.setPixelColor(0, led.Color(r, g, b));
@@ -172,7 +175,7 @@ size_t recordAudio(uint8_t* buf, uint32_t maxBytes, bool waitButtonRelease) {
   maxMicPeak = 0;
 
   while (pcmOffset + 512 < maxBytes) {
-    if (waitButtonRelease && digitalRead(TOUCH_PIN) == LOW && (millis() - startRec > 700)) break;
+    if (waitButtonRelease && !isTouched() && (millis() - startRec > 700)) break;
     if (!waitButtonRelease && (millis() - startRec > 4000)) break;
     i2s_channel_read(rx_handle, rawBuf, sizeof(rawBuf), &bytesRead, 100);
     int samples = bytesRead / 4;
@@ -194,9 +197,11 @@ String speechToText(uint8_t* data, size_t len, int &httpCodeOut) {
     httpCodeOut = -1;
     return "";
   }
+  WiFiClientSecure client;
+  client.setInsecure();
   HTTPClient http;
   http.setTimeout(20000);
-  http.begin("https://huggingface.co");
+  http.begin(client, "https://huggingface.co");
   http.addHeader("Authorization", "Bearer " + hfToken);
   http.addHeader("Content-Type", "audio/wav");
   http.addHeader("User-Agent", "Mozilla/5.0");
@@ -213,43 +218,30 @@ String speechToText(uint8_t* data, size_t len, int &httpCodeOut) {
   return result;
 }
 
-String askGigaChat(String userPrompt) {
-  if (gigaKey.length() < 10) return "[SAD] Не задан ключ ГигаЧат в настройках.";
+String askAI(String userPrompt) {
+  if (hfToken.length() < 5) return "[SAD] Не задан токен HuggingFace.";
+  WiFiClientSecure client;
+  client.setInsecure();
   HTTPClient http;
-  http.setTimeout(15000);
+  http.setTimeout(20000);
 
-  http.begin(String(PROXY_URL) + "?action=oauth");
+  http.begin(client, "https://huggingface.co");
   http.addHeader("Content-Type", "application/json");
-  http.addHeader("Authorization", "Basic " + gigaKey);
-
-  String accessToken = "";
-  int authCode = http.POST("{}");
-  String authResp = http.getString();
-  if (authCode == 200) {
-    JsonDocument doc;
-    deserializeJson(doc, authResp);
-    accessToken = doc["access_token"].as<String>();
-  } else {
-    lastDebugMsg = "OAuth " + String(authCode) + " (" + http.errorToString(authCode) + "): " + authResp.substring(0, 150);
-  }
-  http.end();
-  if (accessToken == "" || accessToken == "null") return "[SAD] Ошибка ГигаЧат код " + String(authCode);
-
-  HTTPClient chatHttp;
-  chatHttp.setTimeout(15000);
-  chatHttp.begin(String(PROXY_URL) + "?action=chat");
-  chatHttp.addHeader("Content-Type", "application/json");
-  chatHttp.addHeader("Authorization", "Bearer " + accessToken);
+  http.addHeader("Authorization", "Bearer " + hfToken);
+  http.addHeader("User-Agent", "Mozilla/5.0");
 
   JsonDocument reqDoc;
-  reqDoc["model"] = "GigaChat";
+  reqDoc["model"] = "Qwen/Qwen2.5-72B-Instruct";
+  reqDoc["max_tokens"] = 180;
   JsonArray msgs = reqDoc["messages"].to<JsonArray>();
+
   JsonObject sys = msgs.add<JsonObject>();
   sys["role"] = "system";
   sys["content"] = "Ты живой милый настольный робот-питомец. Отвечай кратко (1-2 предложения) по-русски без смайликов. "
                    "В конце ответа добавь тег твоей эмоции: [HAPPY], [SURPRISED], [SAD] или [THINK]. "
                    "Если пользователь просит действие, также добавь тег: "
                    "[RADIO_ON], [RADIO_OFF], [RADIO_NEXT], [VOL_UP], [VOL_DOWN], [RAIN], [SCREEN_CLOCK], [SCREEN_WEATHER], [TIMER_5], [TIMER_15].";
+
   JsonObject usr = msgs.add<JsonObject>();
   usr["role"] = "user";
   usr["content"] = userPrompt;
@@ -257,18 +249,18 @@ String askGigaChat(String userPrompt) {
   String body;
   serializeJson(reqDoc, body);
   String reply = "[SAD] Не удалось получить ответ.";
-  int chatCode = chatHttp.POST(body);
-  String chatResp = chatHttp.getString();
+  int chatCode = http.POST(body);
+  String chatResp = http.getString();
   if (chatCode == 200) {
     JsonDocument resDoc;
     deserializeJson(resDoc, chatResp);
     reply = resDoc["choices"][0]["message"]["content"].as<String>();
     lastDebugMsg = "OK: " + reply;
   } else {
-    lastDebugMsg = "Chat " + String(chatCode) + " (" + chatHttp.errorToString(chatCode) + "): " + chatResp.substring(0, 150);
-    reply = "[SAD] Ошибка ответа ИИ код " + String(chatCode);
+    lastDebugMsg = "AI " + String(chatCode) + " (" + http.errorToString(chatCode) + "): " + chatResp.substring(0, 180);
+    reply = "[SAD] Ошибка ИИ код " + String(chatCode);
   }
-  chatHttp.end();
+  http.end();
   return reply;
 }
 void handleAiResponse(String rawReply) {
@@ -409,7 +401,7 @@ void runVoiceInteraction() {
     return;
   }
 
-  String reply = askGigaChat(text);
+  String reply = askAI(text);
   handleAiResponse(reply);
 }
 
@@ -427,7 +419,6 @@ void handleWebRoot() {
                 "<button onclick=\"location.href='/scr?s=3'\">3 дня</button>"
                 "</div><hr>"
                 "<form action='/save' method='POST'>"
-                "GigaChat Auth Key (длина: " + String(gigaKey.length()) + "):<input name='giga' value='" + gigaKey + "'>"
                 "HuggingFace Token (hf_...):<input name='hf' value='" + hfToken + "'>"
                 "Громкость динамика (1..21):<input type='number' min='1' max='21' name='vol' value='" + String(volumeLevel) + "'>"
                 "Широта города (Lat):<input name='lat' value='" + cityLat + "'>"
@@ -453,7 +444,6 @@ void handleWebScr() {
 }
 
 void handleWebSave() {
-  if (server.hasArg("giga")) { gigaKey = server.arg("giga"); gigaKey.trim(); prefs.putString("giga", gigaKey); }
   if (server.hasArg("hf"))   { hfToken = server.arg("hf"); hfToken.trim(); prefs.putString("hf", hfToken); }
   if (server.hasArg("vol"))  { volumeLevel = constrain(server.arg("vol").toInt(), 1, 21); prefs.putInt("vol", volumeLevel); audio.setVolume(volumeLevel); }
   if (server.hasArg("lat"))  { cityLat = server.arg("lat"); prefs.putString("lat", cityLat); }
@@ -479,7 +469,7 @@ void handleWebChat() {
   server.send(200, "text/html", "<meta charset='utf-8'><h3>Отправлено! Обнови страницу <a href='/'>Назад</a> через 3 сек, чтобы увидеть ответ.</h3>");
   if (q.length() > 0) {
     if (radioPlaying) audio.stopSong();
-    String reply = askGigaChat(q);
+    String reply = askAI(q);
     handleAiResponse(reply);
   }
 }
@@ -621,6 +611,7 @@ void drawWeather3Days() {
 
 void setup() {
   Serial.begin(115200);
+  gpio_reset_pin((gpio_num_t)TOUCH_PIN);
   pinMode(TOUCH_PIN, INPUT);
   pinMode(BOOT_PIN, INPUT_PULLUP);
   led.begin();
@@ -641,8 +632,9 @@ void setup() {
     setLed(30, 20, 0);
   }
 
+  touchActiveLevel = (digitalRead(TOUCH_PIN) == LOW) ? HIGH : LOW;
+
   prefs.begin("ai-pet", false);
-  gigaKey = prefs.getString("giga", "");
   hfToken = prefs.getString("hf", "");
   cityLat = prefs.getString("lat", "47.23");
   cityLon = prefs.getString("lon", "38.90");
@@ -689,16 +681,16 @@ void loop() {
     lastWeatherUpdate = millis();
   }
 
-  static bool lastTouch = LOW;
+  static bool lastTouch = false;
   static unsigned long downTime = 0, lastRelease = 0;
   static int tapCount = 0;
-  bool curTouch = digitalRead(TOUCH_PIN);
+  bool curTouch = isTouched();
 
-  if (curTouch == HIGH && lastTouch == LOW) {
+  if (curTouch && !lastTouch) {
     downTime = millis();
     lastActivity = millis();
   }
-  if (curTouch == LOW && lastTouch == HIGH) {
+  if (!curTouch && lastTouch) {
     unsigned long dur = millis() - downTime;
     if (dur >= 650 && dur < 10000) {
       tapCount = 0;
@@ -773,6 +765,9 @@ void loop() {
       case 1: drawClock(); break;
       case 2: drawWeatherToday(); break;
       case 3: drawWeather3Days(); break;
+    }
+    if (curTouch) {
+      u8g2.drawDisc(123, 4, 3);
     }
     if (millis() < bannerUntil) {
       u8g2.setDrawColor(0);
