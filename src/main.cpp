@@ -36,14 +36,10 @@ WebServer server(80);
 WiFiManager wm;
 i2s_chan_handle_t rx_handle = NULL;
 
-String gigaKey = "";
 String hfToken = "";
-String cityLat = "47.23";
-String cityLon = "38.90";
+String cityName = "Taganrog";
 int volumeLevel = 19;
 String lastDebugMsg = "Пока нет запросов";
-
-const char* PROXY_URL = "https://yandexcloud.net";
 
 struct Station { const char* name; const char* url; };
 Station stations[] = {
@@ -64,9 +60,10 @@ unsigned long lastActivity = 0;
 String statusBanner = "";
 unsigned long bannerUntil = 0;
 
-float curTemp = 0; int curHum = 0; int curCode = 0;
-float maxTemp[3], minTemp[3]; int dailyCode[3];
-String dayNames[3] = {"Сег", "Зав", "Псл"};
+String weatherNowTemp = "--°C";
+String weatherNowHum = "--%";
+String weatherNowDesc = "Загрузка...";
+String weatherForecast[3] = {"Сег: загрузка...", "Зав: загрузка...", "Псл: загрузка..."};
 unsigned long lastWeatherUpdate = 0;
 bool weatherFirstDone = false;
 unsigned long timerEndMillis = 0;
@@ -96,34 +93,25 @@ void showBanner(String text, int ms = 2500) {
   bannerUntil = millis() + ms;
 }
 
-String getWeatherDesc(int code) {
-  if (code == 0) return "Ясно";
-  if (code <= 3) return "Облачно";
-  if (code <= 48) return "Туман";
-  if (code <= 67) return "Дождь";
-  if (code <= 77) return "Снег";
-  if (code <= 82) return "Ливень";
-  return "Гроза";
-}
-
 void updateWeather() {
   if (WiFi.status() != WL_CONNECTED) return;
   HTTPClient http;
   http.setTimeout(8000);
-  String url = "http://open-meteo.com" + cityLat + "&longitude=" + cityLon +
-               "&current=temperature_2m,relative_humidity_2m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=Europe%2FMoscow&forecast_days=3";
+  http.addHeader("User-Agent", "curl/7.81.0");
+  String url = "http://wttr.in" + cityName + "?format=%t|%h|%C&lang=ru";
   if (http.begin(url)) {
     int code = http.GET();
     if (code == 200) {
-      JsonDocument doc;
-      deserializeJson(doc, http.getString());
-      curTemp = doc["current"]["temperature_2m"] | 0.0f;
-      curHum = doc["current"]["relative_humidity_2m"] | 0;
-      curCode = doc["current"]["weather_code"] | 0;
-      for (int i = 0; i < 3; i++) {
-        maxTemp[i] = doc["daily"]["temperature_2m_max"][i] | 0.0f;
-        minTemp[i] = doc["daily"]["temperature_2m_min"][i] | 0.0f;
-        dailyCode[i] = doc["daily"]["weather_code"][i] | 0;
+      String resp = http.getString();
+      resp.trim();
+      int p1 = resp.indexOf('|');
+      int p2 = resp.indexOf('|', p1 + 1);
+      if (p1 > 0 && p2 > p1) {
+        weatherNowTemp = resp.substring(0, p1);
+        weatherNowTemp.replace("+", "");
+        weatherNowHum = resp.substring(p1 + 1, p2);
+        weatherNowDesc = resp.substring(p2 + 1);
+        weatherForecast[0] = "Сег: " + weatherNowTemp + " " + weatherNowDesc;
       }
     }
     http.end();
@@ -221,70 +209,67 @@ String speechToText(uint8_t* data, size_t len, int &httpCodeOut) {
 }
 
 String askAI(String userPrompt) {
-  if (gigaKey.length() < 10) return "[SAD] Не задан ключ ГигаЧат в настройках.";
-  WiFiClientSecure client;
-  client.setInsecure();
-  HTTPClient http;
-  http.setTimeout(15000);
-  http.setReuse(false);
+  if (hfToken.length() < 5) return "[SAD] Не задан токен HuggingFace.";
 
-  http.begin(client, String(PROXY_URL) + "?action=oauth");
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("Authorization", "Basic " + gigaKey);
+  const char* endpoints[] = {
+    "https://huggingface.co",
+    "https://huggingface.co",
+    "https://huggingface.co"
+  };
+  const char* models[] = {
+    "Qwen/Qwen2.5-7B-Instruct",
+    "meta-llama/llama-3.2-3b-instruct",
+    "Meta-Llama-3.1-8B-Instruct"
+  };
 
-  String accessToken = "";
-  int authCode = http.POST("{}");
-  String authResp = http.getString();
-  if (authCode == 200) {
-    JsonDocument doc;
-    deserializeJson(doc, authResp);
-    accessToken = doc["access_token"].as<String>();
-  } else {
-    char errBuf[100] = {0};
-    client.lastError(errBuf, sizeof(errBuf));
-    lastDebugMsg = "OAuth " + String(authCode) + " (" + http.errorToString(authCode) + ") SSL:" + String(errBuf) + " " + authResp.substring(0, 120);
+  int lastCode = 0;
+  String lastResp = "";
+
+  for (int m = 0; m < 3; m++) {
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    http.setTimeout(20000);
+
+    http.begin(client, endpoints[m]);
+    http.addHeader("Content-Type", "application/json");
+    http.addHeader("Authorization", "Bearer " + hfToken);
+    http.addHeader("User-Agent", "Mozilla/5.0");
+
+    JsonDocument reqDoc;
+    reqDoc["model"] = models[m];
+    reqDoc["max_tokens"] = 180;
+    JsonArray msgs = reqDoc["messages"].to<JsonArray>();
+
+    JsonObject sys = msgs.add<JsonObject>();
+    sys["role"] = "system";
+    sys["content"] = "Ты живой милый настольный робот-питомец. Отвечай кратко (1-2 предложения) по-русски без смайликов. "
+                     "В конце ответа добавь тег твоей эмоции: [HAPPY], [SURPRISED], [SAD] или [THINK]. "
+                     "Если пользователь просит действие, также добавь тег: "
+                     "[RADIO_ON], [RADIO_OFF], [RADIO_NEXT], [VOL_UP], [VOL_DOWN], [RAIN], [SCREEN_CLOCK], [SCREEN_WEATHER], [TIMER_5], [TIMER_15].";
+
+    JsonObject usr = msgs.add<JsonObject>();
+    usr["role"] = "user";
+    usr["content"] = userPrompt;
+
+    String body;
+    serializeJson(reqDoc, body);
+    lastCode = http.POST(body);
+    lastResp = http.getString();
+    http.end();
+
+    if (lastCode == 200) {
+      JsonDocument resDoc;
+      deserializeJson(resDoc, lastResp);
+      String reply = resDoc["choices"][0]["message"]["content"].as<String>();
+      reply.trim();
+      lastDebugMsg = "OK: " + reply;
+      return reply;
+    }
   }
-  http.end();
-  if (accessToken == "" || accessToken == "null") return "[SAD] Ошибка ГигаЧат код " + String(authCode);
 
-  WiFiClientSecure chatClient;
-  chatClient.setInsecure();
-  HTTPClient chatHttp;
-  chatHttp.setTimeout(15000);
-  chatHttp.setReuse(false);
-  chatHttp.begin(chatClient, String(PROXY_URL) + "?action=chat");
-  chatHttp.addHeader("Content-Type", "application/json");
-  chatHttp.addHeader("Authorization", "Bearer " + accessToken);
-
-  JsonDocument reqDoc;
-  reqDoc["model"] = "GigaChat";
-  JsonArray msgs = reqDoc["messages"].to<JsonArray>();
-  JsonObject sys = msgs.add<JsonObject>();
-  sys["role"] = "system";
-  sys["content"] = "Ты живой милый настольный робот-питомец. Отвечай кратко (1-2 предложения) по-русски без смайликов. "
-                   "В конце ответа добавь тег твоей эмоции: [HAPPY], [SURPRISED], [SAD] или [THINK]. "
-                   "Если пользователь просит действие, также добавь тег: "
-                   "[RADIO_ON], [RADIO_OFF], [RADIO_NEXT], [VOL_UP], [VOL_DOWN], [RAIN], [SCREEN_CLOCK], [SCREEN_WEATHER], [TIMER_5], [TIMER_15].";
-  JsonObject usr = msgs.add<JsonObject>();
-  usr["role"] = "user";
-  usr["content"] = userPrompt;
-
-  String body;
-  serializeJson(reqDoc, body);
-  String reply = "[SAD] Не удалось получить ответ.";
-  int chatCode = chatHttp.POST(body);
-  String chatResp = chatHttp.getString();
-  if (chatCode == 200) {
-    JsonDocument resDoc;
-    deserializeJson(resDoc, chatResp);
-    reply = resDoc["choices"][0]["message"]["content"].as<String>();
-    lastDebugMsg = "OK: " + reply;
-  } else {
-    lastDebugMsg = "Chat " + String(chatCode) + " (" + chatHttp.errorToString(chatCode) + "): " + chatResp.substring(0, 150);
-    reply = "[SAD] Ошибка ответа ИИ код " + String(chatCode);
-  }
-  chatHttp.end();
-  return reply;
+  lastDebugMsg = "AI " + String(lastCode) + ": " + lastResp.substring(0, 180);
+  return "[SAD] Ошибка ИИ код " + String(lastCode);
 }
 void handleAiResponse(String rawReply) {
   bool resumeRadioAfter = false;
@@ -439,14 +424,12 @@ void handleWebRoot() {
                 "<button onclick=\"location.href='/scr?s=0'\">Глазки</button>"
                 "<button onclick=\"location.href='/scr?s=1'\">Часы</button>"
                 "<button onclick=\"location.href='/scr?s=2'\">Погода</button>"
-                "<button onclick=\"location.href='/scr?s=3'\">3 дня</button>"
+                "<button onclick=\"location.href='/scr?s=3'\">Радио</button>"
                 "</div><hr>"
                 "<form action='/save' method='POST'>"
-                "GigaChat Auth Key (длина: " + String(gigaKey.length()) + "):<input name='giga' value='" + gigaKey + "'>"
                 "HuggingFace Token (hf_...):<input name='hf' value='" + hfToken + "'>"
                 "Громкость динамика (1..21):<input type='number' min='1' max='21' name='vol' value='" + String(volumeLevel) + "'>"
-                "Широта города (Lat):<input name='lat' value='" + cityLat + "'>"
-                "Долгота города (Lon):<input name='lon' value='" + cityLon + "'>"
+                "Город (англ., например Taganrog):<input name='city' value='" + cityName + "'>"
                 "Будильник (ЧЧ:ММ, пусто=выкл):<input name='alarm' placeholder='07:30'>"
                 "<button type='submit'>Сохранить</button></form>"
                 "<hr><h3>Быстрый чат / Команда текстом</h3>"
@@ -468,11 +451,9 @@ void handleWebScr() {
 }
 
 void handleWebSave() {
-  if (server.hasArg("giga")) { gigaKey = server.arg("giga"); gigaKey.trim(); prefs.putString("giga", gigaKey); }
   if (server.hasArg("hf"))   { hfToken = server.arg("hf"); hfToken.trim(); prefs.putString("hf", hfToken); }
   if (server.hasArg("vol"))  { volumeLevel = constrain(server.arg("vol").toInt(), 1, 21); prefs.putInt("vol", volumeLevel); audio.setVolume(volumeLevel); }
-  if (server.hasArg("lat"))  { cityLat = server.arg("lat"); prefs.putString("lat", cityLat); }
-  if (server.hasArg("lon"))  { cityLon = server.arg("lon"); prefs.putString("lon", cityLon); }
+  if (server.hasArg("city")) { cityName = server.arg("city"); cityName.trim(); prefs.putString("city", cityName); }
   if (server.hasArg("alarm")) {
     String al = server.arg("alarm");
     int colon = al.indexOf(':');
@@ -615,23 +596,25 @@ void drawClock() {
 void drawWeatherToday() {
   u8g2.setFont(u8g2_font_6x13_t_cyrillic);
   u8g2.setCursor(0, 12);
-  u8g2.print("Погода сейчас:");
+  u8g2.print("Погода (" + cityName + "):");
 
   u8g2.setFont(u8g2_font_logisoso24_tf);
   u8g2.setCursor(0, 44);
-  u8g2.print(String(curTemp, 1) + "°C");
+  u8g2.print(weatherNowTemp);
 
   u8g2.setFont(u8g2_font_6x13_t_cyrillic);
   u8g2.setCursor(0, 61);
-  u8g2.print(getWeatherDesc(curCode) + " | Вл:" + String(curHum) + "%");
+  u8g2.print(weatherNowDesc + " | " + weatherNowHum);
 }
 
-void drawWeather3Days() {
+void drawRadioScreen() {
   u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-  for (int i = 0; i < 3; i++) {
-    u8g2.setCursor(0, 16 + i * 21);
-    u8g2.print(dayNames[i] + ": " + String((int)minTemp[i]) + ".." + String((int)maxTemp[i]) + "° " + getWeatherDesc(dailyCode[i]));
-  }
+  u8g2.setCursor(0, 16);
+  u8g2.print(radioPlaying ? "Радио: ИГРАЕТ" : "Радио: ПАУЗА");
+  u8g2.setCursor(0, 38);
+  u8g2.print(stations[currentStation].name);
+  u8g2.setCursor(0, 58);
+  u8g2.print("Скажи: Включи радио");
 }
 
 void setup() {
@@ -658,10 +641,8 @@ void setup() {
   }
 
   prefs.begin("ai-pet", false);
-  gigaKey = prefs.getString("giga", "");
   hfToken = prefs.getString("hf", "");
-  cityLat = prefs.getString("lat", "47.23");
-  cityLon = prefs.getString("lon", "38.90");
+  cityName = prefs.getString("city", "Taganrog");
   volumeLevel = prefs.getInt("vol", 19);
 
   u8g2.clearBuffer();
@@ -716,13 +697,11 @@ void loop() {
     lastActivity = millis();
   }
 
-  // Удержание дольше 950 мс запускает голосовой вопрос
   if (curTouch && !voiceTriggeredThisHold && (millis() - downTime >= 950)) {
     voiceTriggeredThisHold = true;
     runVoiceInteraction();
   }
 
-  // Любое быстрое касание (< 900 мс) мгновенно переключает экран без задержки
   if (!curTouch && lastTouch && !voiceTriggeredThisHold) {
     unsigned long dur = millis() - downTime;
     if (dur >= 1 && dur < 900) {
@@ -770,7 +749,7 @@ void loop() {
       case 0: drawEyes(); break;
       case 1: drawClock(); break;
       case 2: drawWeatherToday(); break;
-      case 3: drawWeather3Days(); break;
+      case 3: drawRadioScreen(); break;
     }
     if (curTouch) {
       u8g2.drawDisc(123, 4, 3);
