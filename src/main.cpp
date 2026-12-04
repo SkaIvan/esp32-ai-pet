@@ -218,7 +218,10 @@ String askGigaChat(String userPrompt) {
   HTTPClient http;
   http.setTimeout(15000);
 
-  http.begin(client, "https://sberbank.ru");
+  if (!http.begin(client, "ngw.devices.sberbank.ru", 9443, "/api/v2/oauth", true)) {
+    lastDebugMsg = "Ошибка инициализации подключения 9443";
+    return "[SAD] Ошибка подключения к Сберу.";
+  }
   http.addHeader("Content-Type", "application/x-www-form-urlencoded");
   http.addHeader("Accept", "application/json");
   http.addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
@@ -238,12 +241,15 @@ String askGigaChat(String userPrompt) {
     deserializeJson(doc, authResp);
     accessToken = doc["access_token"].as<String>();
   } else {
-    lastDebugMsg = "Auth HTTP " + String(authCode) + ": " + authResp;
+    lastDebugMsg = "Auth HTTP " + String(authCode) + ": " + authResp + " | Err: " + http.errorToString(authCode);
   }
   http.end();
   if (accessToken == "") return "[SAD] Ошибка ГигаЧат: код " + String(authCode);
 
-  http.begin(client, "https://sberbank.ru");
+  if (!http.begin(client, "gigachat.devices.sberbank.ru", 443, "/api/v1/chat/completions", true)) {
+    lastDebugMsg = "Ошибка инициализации чата 443";
+    return "[SAD] Ошибка подключения к чату.";
+  }
   http.addHeader("Content-Type", "application/json");
   http.addHeader("Accept", "application/json");
   http.addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
@@ -273,7 +279,7 @@ String askGigaChat(String userPrompt) {
     reply = resDoc["choices"][0]["message"]["content"].as<String>();
     lastDebugMsg = "OK: " + reply;
   } else {
-    lastDebugMsg = "Chat HTTP " + String(chatCode) + ": " + chatResp;
+    lastDebugMsg = "Chat HTTP " + String(chatCode) + ": " + chatResp + " | Err: " + http.errorToString(chatCode);
     reply = "[SAD] Ошибка ответа ИИ: код " + String(chatCode);
   }
   http.end();
