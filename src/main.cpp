@@ -8,7 +8,6 @@
 #include <ArduinoJson.h>
 #include <U8g2lib.h>
 #include <Wire.h>
-#include <time.h>
 #include <driver/gpio.h>
 #include <Adafruit_NeoPixel.h>
 
@@ -25,11 +24,10 @@ WebServer server(80);
 WiFiManager wm;
 
 String gigaKey = "";
-String cityName = "Taganrog";
 const char* PROXY_URL = "https://yandexcloud.net";
 
-String diagWeather = "Не проверялось";
-String diagAI = "Не проверялось";
+String diagTCP = "Не проверялось";
+String diagSSL = "Не проверялось";
 
 void setLed(uint8_t r, uint8_t g, uint8_t b) {
   led.setPixelColor(0, led.Color(r, g, b));
@@ -44,49 +42,41 @@ void drawDiagScreen() {
   u8g2.setCursor(0, 26);
   u8g2.print("RAM: " + String(ESP.getFreeHeap() / 1024) + " KB");
   u8g2.setCursor(0, 42);
-  u8g2.print("Пог: " + diagWeather.substring(0, 18));
+  u8g2.print("TCP: " + diagTCP.substring(0, 18));
   u8g2.setCursor(0, 58);
-  u8g2.print("ИИ: " + diagAI.substring(0, 19));
+  u8g2.print("SSL: " + diagSSL.substring(0, 18));
   u8g2.sendBuffer();
 }
 void runNetworkTests() {
   if (WiFi.status() != WL_CONNECTED) {
-    diagWeather = "Нет Wi-Fi";
-    diagAI = "Нет Wi-Fi";
+    diagTCP = "Нет Wi-Fi";
+    diagSSL = "Нет Wi-Fi";
     return;
   }
 
-  // 1. Тест погоды (HTTPS wttr.in)
+  // 1. Тест чистого TCP/HTTP (без SSL)
   {
-    WiFiClientSecure client;
-    client.setInsecure();
     HTTPClient http;
-    http.setTimeout(10000);
-    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-    String url = "https://wttr.in" + cityName + "?format=%t+%C&lang=ru";
-    if (http.begin(client, url)) {
-      http.addHeader("User-Agent", "curl/7.81.0");
+    http.setTimeout(8000);
+    if (http.begin("http://httpbin.org")) {
       int code = http.GET();
       if (code == 200) {
         String resp = http.getString();
+        resp.replace("\n", "");
         resp.trim();
-        if (resp.indexOf("DOCTYPE") >= 0 || resp.indexOf("<html") >= 0) {
-          diagWeather = "Блок провайдера 10016";
-        } else {
-          diagWeather = resp;
-        }
+        diagTCP = "OK " + resp;
       } else {
-        diagWeather = "Код " + String(code) + " " + http.errorToString(code);
+        diagTCP = "Код " + String(code) + " " + http.errorToString(code);
       }
       http.end();
     } else {
-      diagWeather = "Ошибка begin()";
+      diagTCP = "Ошибка begin()";
     }
   }
 
-  // 2. Тест прокси Яндекс Облака и GigaChat
+  // 2. Тест HTTPS (прокси Яндекс Облака и GigaChat)
   if (gigaKey.length() < 10) {
-    diagAI = "Нет ключа GigaChat";
+    diagSSL = "Нет ключа GigaChat";
     return;
   }
 
@@ -105,36 +95,35 @@ void runNetworkTests() {
         deserializeJson(doc, resp);
         String token = doc["access_token"].as<String>();
         if (token.length() > 20 && token != "null") {
-          diagAI = "OK! Токен получен";
+          diagSSL = "OK! Токен получен";
         } else {
-          diagAI = "200, но пусто: " + resp.substring(0, 40);
+          diagSSL = "200, но пусто";
         }
       } else {
         char errBuf[80] = {0};
         client.lastError(errBuf, sizeof(errBuf));
-        diagAI = "Код " + String(code) + " (" + http.errorToString(code) + ") " + String(errBuf);
+        diagSSL = "Код " + String(code) + " (" + http.errorToString(code) + ") " + String(errBuf);
       }
       http.end();
     } else {
-      diagAI = "Ошибка begin()";
+      diagSSL = "Ошибка begin()";
     }
   }
 }
 void handleRoot() {
   String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
-                "<title>Тест сети ESP32-S3</title><style>body{font-family:sans-serif;background:#121212;color:#eee;padding:15px}"
+                "<title>Тест TCP и SSL ESP32-S3</title><style>body{font-family:sans-serif;background:#121212;color:#eee;padding:15px}"
                 "input,button{width:100%;padding:10px;margin:6px 0;border-radius:8px;border:1px solid #444;background:#222;color:#fff;box-sizing:border-box}"
                 "button{background:#2ea043;border:none;font-weight:bold;cursor:pointer}.box{background:#1e1e1e;padding:10px;border-radius:8px;font-size:13px;word-break:break-all;margin:8px 0}</style></head><body>"
-                "<h2>Диагностика платы ESP32-S3</h2>"
+                "<h2>Тест сети ESP32-S3</h2>"
                 "<div class='box'><b>Свободная RAM:</b> " + String(ESP.getFreeHeap()) + " байт<br>"
                 "<b>Wi-Fi IP:</b> " + WiFi.localIP().toString() + " (RSSI: " + String(WiFi.RSSI()) + " dBm)<br>"
-                "<b>DNS:</b> " + WiFi.dnsIP().toString() + "</div>"
-                "<div class='box'><b>Результат Погоды:</b><br>" + diagWeather + "</div>"
-                "<div class='box'><b>Результат ИИ (Яндекс/GigaChat):</b><br>" + diagAI + "</div>"
+                "<b>Шлюз:</b> " + WiFi.gatewayIP().toString() + " | <b>DNS:</b> " + WiFi.dnsIP().toString() + "</div>"
+                "<div class='box'><b>1. Чистый TCP/HTTP (без SSL):</b><br>" + diagTCP + "</div>"
+                "<div class='box'><b>2. Защищённый HTTPS (Яндекс/GigaChat):</b><br>" + diagSSL + "</div>"
                 "<form action='/retest' method='POST'><button type='submit' style='background:#1f6feb'>Повторить тест сейчас</button></form>"
                 "<hr><form action='/save' method='POST'>"
                 "GigaChat Auth Key (длина: " + String(gigaKey.length()) + "):<input name='giga' value='" + gigaKey + "'>"
-                "Город (англ.):<input name='city' value='" + cityName + "'>"
                 "<button type='submit'>Сохранить и проверить</button></form>"
                 "<hr><form action='/resetwifi' method='POST'><button type='submit' style='background:#da3633'>Сменить сеть Wi-Fi</button></form>"
                 "</body></html>";
@@ -152,7 +141,6 @@ void handleRetest() {
 
 void handleSave() {
   if (server.hasArg("giga")) { gigaKey = server.arg("giga"); gigaKey.trim(); prefs.putString("giga", gigaKey); }
-  if (server.hasArg("city")) { cityName = server.arg("city"); cityName.trim(); prefs.putString("city", cityName); }
   runNetworkTests();
   drawDiagScreen();
   server.sendHeader("Location", "/");
@@ -189,7 +177,6 @@ void setup() {
 
   prefs.begin("ai-pet", false);
   gigaKey = prefs.getString("giga", "");
-  cityName = prefs.getString("city", "Taganrog");
 
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_6x13_t_cyrillic);
