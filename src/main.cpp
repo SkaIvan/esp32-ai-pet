@@ -215,44 +215,62 @@ String askGigaChat(String userPrompt) {
   if (gigaKey.length() < 10) return "[SAD] Не задан ключ ГигаЧат в настройках.";
   WiFiClientSecure client;
   client.setInsecure();
-  HTTPClient http;
-  http.setTimeout(15000);
+  client.setTimeout(15000);
 
-  if (!http.begin(client, "ngw.devices.sberbank.ru", 9443, "/api/v2/oauth", true)) {
-    lastDebugMsg = "Ошибка инициализации подключения 9443";
-    return "[SAD] Ошибка подключения к Сберу.";
+  if (!client.connect("ngw.devices.sberbank.ru", 9443)) {
+    lastDebugMsg = "SSL connect 9443 failed (роутер/провайдер не пускает на порт 9443)";
+    return "[SAD] Нет связи с сервером Сбера 9443.";
   }
-  http.addHeader("Content-Type", "application/x-www-form-urlencoded");
-  http.addHeader("Accept", "application/json");
-  http.addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
 
   char rquid[37];
   snprintf(rquid, sizeof(rquid), "%08x-%04x-4%03x-8%03x-%012llx",
            (uint32_t)esp_random(), (uint16_t)esp_random(), (uint16_t)esp_random() & 0x0FFF,
            (uint16_t)esp_random() & 0x0FFF, ((uint64_t)esp_random() << 32) | esp_random());
-  http.addHeader("RqUID", rquid);
-  http.addHeader("Authorization", "Basic " + gigaKey);
 
+  String postData = "scope=GIGACHAT_API_PERS";
+  client.println("POST /api/v2/oauth HTTP/1.1");
+  client.println("Host: ngw.devices.sberbank.ru:9443");
+  client.println("Content-Type: application/x-www-form-urlencoded");
+  client.println("Accept: application/json");
+  client.println("User-Agent: Mozilla/5.0");
+  client.println("RqUID: " + String(rquid));
+  client.println("Authorization: Basic " + gigaKey);
+  client.println("Content-Length: " + String(postData.length()));
+  client.println("Connection: close");
+  client.println();
+  client.print(postData);
+
+  unsigned long tStart = millis();
+  while (client.connected() && !client.available() && millis() - tStart < 10000) {
+    delay(10);
+  }
+
+  String rawResp = "";
+  while (client.available()) {
+    rawResp += (char)client.read();
+  }
+  client.stop();
+
+  int jsonStart = rawResp.indexOf('{');
   String accessToken = "";
-  int authCode = http.POST("scope=GIGACHAT_API_PERS");
-  String authResp = http.getString();
-  if (authCode == 200) {
+  if (jsonStart >= 0) {
     JsonDocument doc;
-    deserializeJson(doc, authResp);
+    deserializeJson(doc, rawResp.substring(jsonStart));
     accessToken = doc["access_token"].as<String>();
-  } else {
-    lastDebugMsg = "Auth HTTP " + String(authCode) + ": " + authResp + " | Err: " + http.errorToString(authCode);
   }
-  http.end();
-  if (accessToken == "") return "[SAD] Ошибка ГигаЧат: код " + String(authCode);
+  if (accessToken == "" || accessToken == "null") {
+    lastDebugMsg = "Auth raw: " + rawResp.substring(0, 220);
+    return "[SAD] Ошибка авторизации ГигаЧат.";
+  }
 
-  if (!http.begin(client, "gigachat.devices.sberbank.ru", 443, "/api/v1/chat/completions", true)) {
-    lastDebugMsg = "Ошибка инициализации чата 443";
-    return "[SAD] Ошибка подключения к чату.";
-  }
+  WiFiClientSecure chatClient;
+  chatClient.setInsecure();
+  HTTPClient http;
+  http.setTimeout(15000);
+  http.begin(chatClient, "https://sberbank.ru");
   http.addHeader("Content-Type", "application/json");
   http.addHeader("Accept", "application/json");
-  http.addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+  http.addHeader("User-Agent", "Mozilla/5.0");
   http.addHeader("Authorization", "Bearer " + accessToken);
 
   JsonDocument reqDoc;
@@ -279,7 +297,7 @@ String askGigaChat(String userPrompt) {
     reply = resDoc["choices"][0]["message"]["content"].as<String>();
     lastDebugMsg = "OK: " + reply;
   } else {
-    lastDebugMsg = "Chat HTTP " + String(chatCode) + ": " + chatResp + " | Err: " + http.errorToString(chatCode);
+    lastDebugMsg = "Chat HTTP " + String(chatCode) + ": " + chatResp;
     reply = "[SAD] Ошибка ответа ИИ: код " + String(chatCode);
   }
   http.end();
